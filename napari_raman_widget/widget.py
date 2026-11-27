@@ -338,6 +338,15 @@ class HardwareWidget(QWidget):
         objective_row.addWidget(self.objective_combo)
         loading_layout.addLayout(objective_row)
 
+        def _refresh_lipiddrop_status(*_args):
+            from .workflow_docks import refresh_control_hub
+            refresh_control_hub(self)
+
+        self._refresh_lipiddrop_status = _refresh_lipiddrop_status
+        self.sel_vdm_path.textChanged.connect(_refresh_lipiddrop_status)
+        self.objective_combo.currentTextChanged.connect(_refresh_lipiddrop_status)
+        _refresh_lipiddrop_status()
+
         self.connect_btn = QPushButton("Connect hardware")
         self.disconnect_btn = QPushButton("Disconnect")
         self.reload_tf_btn = QPushButton("Reload transformer")
@@ -1559,6 +1568,9 @@ class HardwareWidget(QWidget):
                 self.objective_combo.setEnabled(False)
         finally:
             self.objective_combo.blockSignals(False)
+        refresh = getattr(self, "_refresh_lipiddrop_status", None)
+        if callable(refresh):
+            refresh()
 
     def _refresh_objective_combo(self):
         """Display the current objective device state index."""
@@ -1591,6 +1603,17 @@ class HardwareWidget(QWidget):
             self._set_objective_combo([objective], current=objective)
             self.objective_combo.setEnabled(False)
         return objective
+
+    def _on_status_property_changed(self, device, prop, *_args):
+        """Keep objective/calibration readiness synchronized without motion."""
+        if self.core is None or device != "Objective":
+            return
+        self._refresh_objective_combo()
+        if self.sel_vdm_path.text().strip():
+            self._load_vandermonde()
+        refresh = getattr(self, "_refresh_lipiddrop_status", None)
+        if callable(refresh):
+            refresh()
 
     def _load_vandermonde(self):
         """Load the model entry for the current objective state index."""
@@ -2624,6 +2647,16 @@ class HardwareWidget(QWidget):
                 self.transformer = CoordTransformer.from_json(tf)
                 self._reset_galvo_voltage_inputs()
 
+            status_callback = getattr(
+                self, "_on_status_property_changed", None
+            )
+            if callable(status_callback):
+                try:
+                    self.core.events.propertyChanged.disconnect(status_callback)
+                except (AttributeError, TypeError, RuntimeError):
+                    pass
+                self.core.events.propertyChanged.connect(status_callback)
+
             objective = self._refresh_objective_combo()
             vdm_msg = self._load_vandermonde()
 
@@ -2683,6 +2716,14 @@ class HardwareWidget(QWidget):
             self.status.setText("Status: stopping MDA; disconnect after it finishes")
             return
         if self.core is not None:
+            status_callback = getattr(
+                self, "_on_status_property_changed", None
+            )
+            if callable(status_callback):
+                try:
+                    self.core.events.propertyChanged.disconnect(status_callback)
+                except (AttributeError, TypeError, RuntimeError):
+                    pass
             try:
                 from cns_control.utils import stop_live_acquisitions
                 stop_live_acquisitions(self.core)

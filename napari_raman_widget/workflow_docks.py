@@ -92,16 +92,68 @@ def _dock_main_window(dock) -> QMainWindow | None:
 
 
 def refresh_control_hub(owner) -> None:
-    """Refresh the compact, hardware-free workflow readiness card."""
+    """Refresh live readiness state without moving microscope hardware."""
     connected = owner.core is not None
-    objective = getattr(owner, "objective_combo", None)
-    objective_text = objective.currentText() if objective is not None else ""
-    objective_ready = bool(
-        connected
-        and objective_text
-        and objective_text not in {"(connect first)", "(index unavailable)"}
+
+    # Read the current objective from the device when connected. The disabled
+    # combo can update asynchronously after connection, so it is not a reliable
+    # primary state source by itself.
+    objective_index = ""
+    if connected:
+        reader = getattr(owner, "_current_objective", None)
+        if callable(reader):
+            try:
+                objective_index = str(reader() or "")
+            except Exception:
+                objective_index = ""
+    if not objective_index:
+        objective = getattr(owner, "objective_combo", None)
+        combo_text = objective.currentText() if objective is not None else ""
+        if combo_text not in {"(connect first)", "(index unavailable)"}:
+            objective_index = combo_text
+
+    objective_label = ""
+    if connected and objective_index:
+        try:
+            objective_label = str(owner.core.getStateLabel("Objective") or "")
+        except Exception:
+            objective_label = ""
+    objective_ready = bool(connected and objective_index)
+    objective_text = (
+        f"{objective_label} · index {objective_index}"
+        if objective_label and objective_label != objective_index
+        else (f"Index {objective_index}" if objective_index else "Connect microscope")
     )
-    calibration = owner.vandermonde is not None
+
+    # Loading a selected Vandermonde model is a read-only file operation. Keep
+    # the card synchronized with the active objective whenever it refreshes.
+    path_control = getattr(owner, "sel_vdm_path", None)
+    calibration_path = path_control.text().strip() if path_control is not None else ""
+    if connected and objective_index and calibration_path:
+        ensure = getattr(owner, "_ensure_current_vandermonde", None)
+        if callable(ensure):
+            try:
+                ensure()
+            except Exception:
+                pass
+    loaded_objective = str(getattr(owner, "vandermonde_objective", "") or "")
+    calibration = bool(
+        owner.vandermonde is not None
+        and objective_index
+        and loaded_objective == objective_index
+    )
+    if calibration:
+        calibration_text = f"Loaded · index {objective_index}"
+        calibration_level = "ready"
+    elif calibration_path and connected:
+        calibration_text = f"Not loaded · index {objective_index or '?'}"
+        calibration_level = "attention"
+    elif calibration_path:
+        calibration_text = "File selected"
+        calibration_level = "inactive"
+    else:
+        calibration_text = "No file selected"
+        calibration_level = "attention" if connected else "inactive"
 
     fixed = getattr(owner, "_fixed", {}) or {}
     rejected = set(fixed.get("rejected", set()))
@@ -126,14 +178,14 @@ def refresh_control_hub(owner) -> None:
         _set_status_row(
             owner,
             "objective",
-            objective_text if objective_ready else "Connect microscope",
+            objective_text,
             "ready" if objective_ready else "inactive",
         )
         _set_status_row(
             owner,
             "calibration",
-            "Loaded" if calibration else "Not loaded",
-            "ready" if calibration else ("attention" if connected else "inactive"),
+            calibration_text,
+            calibration_level,
         )
         _set_status_row(
             owner,
@@ -160,13 +212,12 @@ def refresh_control_hub(owner) -> None:
             ),
         )
 
-    # Compatibility text for tests or minimal viewer stubs that do not build rows.
     label = getattr(owner, "lipiddrop_hub_status", None)
     if label is not None:
         label.setText(
             f"Microscope: {'Connected' if connected else 'Offline'}\n"
-            f"Objective: {objective_text if objective_ready else 'Connect microscope'}\n"
-            f"Pixel→stage: {'Loaded' if calibration else 'Not loaded'}\n"
+            f"Objective: {objective_text}\n"
+            f"Pixel→stage: {calibration_text}\n"
             f"3D LD targeting: {fixed_targets} selected | "
             f"MDA: {'ready' if fixed_prepared else 'not prepared'}\n"
             f"LD tracking: "

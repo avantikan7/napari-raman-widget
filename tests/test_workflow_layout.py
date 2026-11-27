@@ -42,7 +42,9 @@ def test_lipid_workflows_are_real_dock_tabs_and_hardware_controls_remain(qt_app)
         }
         assert widget.lipiddrop_status_rows["microscope"]["value"].text() == "Offline"
         assert widget.lipiddrop_status_rows["objective"]["value"].text() == "Connect microscope"
-        assert widget.lipiddrop_status_rows["calibration"]["value"].text() == "Not loaded"
+        assert widget.lipiddrop_status_rows["calibration"]["value"].text() in {
+            "No file selected", "File selected"
+        }
         assert widget.lipiddrop_status_rows["targets"]["value"].text() == "0 selected"
         assert widget.lipiddrop_status_rows["targets"]["badge"].text() == "MDA not prepared"
         assert widget.lipiddrop_status_rows["tracking"]["value"].text() == "T0 not set"
