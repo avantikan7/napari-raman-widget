@@ -245,17 +245,17 @@ HELP = {
         "Wheel input over the image replaces zoom; busy-stage input is ignored."
     ),
     "open_shutter_btn": (
-        "Open the laser shutter by switching the Channel config to RM."
+        "Open the laser shutter on Dev1/port0/line0."
     ),
     "close_shutter_btn": (
-        "Close the laser shutter by restoring the previous imaging channel."
+        "Close the laser shutter on Dev1/port0/line0."
     ),
-    "open_filter_btn": (
-        "Open the ND-filter path by removing the autofocus filter with the "
+    "insert_filter_btn": (
+        "Insert the autofocus ND filter into the beam path with the "
         "Micro-Manager DigitalIO device."
     ),
-    "close_filter_btn": (
-        "Close the ND-filter path by inserting the autofocus filter with the "
+    "remove_filter_btn": (
+        "Remove the autofocus ND filter from the beam path with the "
         "Micro-Manager DigitalIO device."
     ),
     "click_center_btn": (

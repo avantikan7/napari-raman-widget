@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import MethodType
+from useq import MDASequence
 
 from qtpy.QtCore import QObject, QTimer
 from qtpy.QtWidgets import (
@@ -20,6 +21,8 @@ from .experiment import (
 )
 from .mda_timing import estimate_mda_time, format_duration
 from .ui_helpers import make_collapsible
+from .axis_order import PositionAxisOrderMixin
+from .save_directory import AcquisitionSaveDirectoryMixin, DEFAULT_SAVE_DIRECTORY
 from .grid_calibration import extend_grid_calibration, extend_wellplate_calibration
 from raman_mda_engine.grid_plan import GRID_KEY, grid_count
 
@@ -270,6 +273,8 @@ class AcquisitionController(QObject):
         self.previous_engine = None
         self.writer = None
         self.active_sequence = None
+        self._measurement_settings = None
+        self.grid_image = None
         self._hardware_snapshot = None
         self.timer = QTimer(panel)
         self.timer.setSingleShot(True)
@@ -277,6 +282,7 @@ class AcquisitionController(QObject):
         self.cancelled = False
         self._finishing = False
         owner.core.mda.events.sequenceCanceled.connect(self.on_cancel)
+        owner.core.mda.events.sequencePauseToggled.connect(self.on_pause_toggled)
         owner.core.mda.events.sequenceFinished.connect(self.finish)
 
     @property
@@ -291,7 +297,14 @@ class AcquisitionController(QObject):
         ext = read_extensions(owner)
         prepared = prepare_acquisition(sequence, ext, self.panel.targets,
                                        image_shape=(owner.core.getImageWidth(), owner.core.getImageHeight()))
+        center = getattr(owner, "_saved_galvo_center", None)
+        if center is not None:
+            # Freeze the hardware center with the run, including delayed starts.
+            prepared = replace(prepared, sequence=prepared.sequence.replace(metadata={
+                **prepared.sequence.metadata, "galvo_center_volts": list(map(float, center))}))
         ext = prepared.extensions
+        from raman_mda_engine.galvo_grid import is_galvo_grid
+        galvo = is_galvo_grid(prepared.sequence)
         if prepared.raman_enabled and not ext.raman.batch and "raman_positions" not in prepared.sequence.metadata:
             import numpy as np
             width, height = owner.core.getImageWidth(), owner.core.getImageHeight()
@@ -302,7 +315,7 @@ class AcquisitionController(QObject):
                 ):
                     raise ValueError("Non-batch Raman requires centered stage positions. Use MDA → Raman to apply selections.")
         needs_raman_hardware = prepared.raman_enabled or ext.autofocus.mode in ("laser", "cell", "glass", "quartz")
-        if needs_raman_hardware and (owner.collector is None or owner.transformer is None):
+        if needs_raman_hardware and (owner.collector is None or (owner.transformer is None and not galvo)):
             raise ValueError("This experiment requires connected Raman hardware and calibration")
         if owner.core.isSequenceRunning() or getattr(owner, "_live_raman_worker", None) is not None:
             raise ValueError("Stop live acquisition before starting MDA")
@@ -334,6 +347,14 @@ class AcquisitionController(QObject):
                    f"Autofocus: {ext.autofocus.mode}; axes: {', '.join(ext.autofocus.axes) or 'none'}\n"
                    f"Tracking: {ext.tracking.enabled}\n\n"
                    + ("Timing uses remembered overhead plus current exposure; live ETA adapts to this run." if estimate.learned_overheads else "Autofocus, tracking, and motion add time. Their internal images are not saved as camera channels."))
+        if galvo:
+            plan = prepared.sequence.metadata[GRID_KEY]
+            region = plan["regions"][0]
+            message += (f"\nGalvo center X/Y: {plan['center_volts']} V; stage XY fixed.\n" +
+                        "; ".join(f"{axis.upper()}: {region[axis][0]:g} to {region[axis][1]:g} V, {region[axis][2]} points" for axis in ("x", "y")))
+        elif GRID_KEY in prepared.sequence.metadata and center is not None:
+            message += (f"\nRaman stage grid: hold saved laser center X/Y {list(map(float, center))} V. "
+                        "Bounds must be marked using this laser spot.")
         if ext.overwrite and output is not None and output.exists():
             message += f"\n\nOverwrite permanently replaces all contents of {output}."
         if QMessageBox.question(self.panel, "Review acquisition", message,
@@ -343,6 +364,7 @@ class AcquisitionController(QObject):
         if owner.core.mda.is_running() or owner.core is not self.panel._mmc:
             raise ValueError("Microscope state changed during review")
         self._hardware_snapshot = (owner.collector, deepcopy(owner.transformer))
+        self._measurement_settings = sequence.model_copy(deep=True)
         self.pending = (prepared, output, estimate, stage_model)
         self.panel.lock(True)
         owner._scheduled_raman_mda = {"sequence": prepared.sequence}
@@ -367,6 +389,18 @@ class AcquisitionController(QObject):
         owner._scheduled_raman_mda = None
         ext = prepared.extensions
         collector, transformer = self._hardware_snapshot
+        display = prepared.sequence.metadata.get(METADATA_KEY, {}).get("raman_grid_editor", {})
+        if prepared.sequence.metadata.get(GRID_KEY, {}).get("backend") == "galvo":
+            display = prepared.sequence.metadata.get(METADATA_KEY, {}).get("galvo_grid_editor", {})
+        self.grid_image = None
+        if GRID_KEY in prepared.sequence.metadata:
+            from .raman_grid_image import RamanGridImage
+            self.grid_image = RamanGridImage(
+                prepared.sequence, display.get("shift_cm", 1003), collector,
+                frame_shape=(owner.core.getImageHeight(), owner.core.getImageWidth()),
+                pixel_size=owner.core.getPixelSizeUm(),
+                output_dir=output,
+            )
         if GRID_KEY in prepared.sequence.metadata:
             metadata = deepcopy(prepared.sequence.metadata)
             regions = metadata[GRID_KEY]["regions"]
@@ -383,11 +417,10 @@ class AcquisitionController(QObject):
             self.active_sequence = prepared.sequence
         self.previous_engine = owner.core.mda.engine
         try:
-            from pymmcore_plus.mda import MDAEngine
+            from .pause_shutter import PausableCameraEngine, PausableRamanEngine
             custom = prepared.raman_enabled or ext.tracking.enabled or GRID_KEY in prepared.sequence.metadata or ext.autofocus.mode not in ("off", "hardware") or ext.raman.camera_positions != "all"
             if custom:
-                from raman_mda_engine import RamanEngine
-                engine = RamanEngine(
+                engine = PausableRamanEngine(
                     mmc=owner.core, spectra_collector=collector, transformer=transformer,
                     default_rm_exp=prepared.raman_exposure, sources=list(prepared.sources),
                     batch=ext.raman.batch, pre_acq=ext.raman.pre_acq,
@@ -414,7 +447,7 @@ class AcquisitionController(QObject):
                     engine.raman_events.autofocusFinished.connect(panel.show_result)
                 owner._connect_raman_visualization(engine)
             else:
-                engine = MDAEngine(owner.core)
+                engine = PausableCameraEngine(owner.core)
             owner.core.register_mda_engine(engine)
             if output is not None:
                 from raman_mda_engine import RamanAcquisitionWriter
@@ -426,13 +459,32 @@ class AcquisitionController(QObject):
                     exact_path=True,
                 )
                 owner.mda_writer = self.writer
+                self.writer.validate_sequence(prepared.sequence)
+                self.writer.prepare_output(self._measurement_settings)
+            self._scan_timing = None
+            if GRID_KEY in prepared.sequence.metadata and output is not None:
+                from raman_mda_engine.scan_timing import ScanTiming
+                try:
+                    self._scan_timing = ScanTiming(output, prepared.sequence)
+                    engine._scan_timing = self._scan_timing
+                    if self.writer is not None:
+                        self.writer._scan_timing = self._scan_timing
+                    if self.grid_image is not None:
+                        self.grid_image._scan_timing = self._scan_timing
+                    print(f"Grid scan timing: {self._scan_timing.path}")
+                except Exception as error:
+                    print(f"Grid scan timing unavailable: {error}")
             owner._raman_mda_pending = True
             owner._raman_mda_writer = self.writer
             owner._start_live_mda_timing(estimate.acquisition_count)
             owner.mda_dir_input.setText(str(output or ""))
             self.cancelled = False
+            preview_error = None
+            if self.grid_image is not None:
+                self.grid_image.start(owner.viewer, owner.status, prepared.sequence)
+                preview_error = self.grid_image.preview_error
             owner.core.run_mda(prepared.sequence, output=None)
-            owner.status.setText("Status: MDA started")
+            owner.status.setText("Status: MDA started" + (f" — {preview_error}" if preview_error else ""))
         except Exception:
             self.finish(reason="failed")
             raise
@@ -441,6 +493,7 @@ class AcquisitionController(QObject):
         if self.pending is not None:
             self.timer.stop()
             self.pending = None
+            self._measurement_settings = None
             self.owner._scheduled_raman_mda = None
             self.panel.lock(False)
             self.owner._finish_live_mda_timing("canceled before start")
@@ -449,6 +502,10 @@ class AcquisitionController(QObject):
 
     def on_cancel(self, *_args):
         self.cancelled = True
+
+    def on_pause_toggled(self, paused):
+        if self.previous_engine is not None:
+            self.owner.core.mda.engine.on_pause_toggled(paused)
 
     def finish(self, *_args, reason=None):
         if self.previous_engine is None or self._finishing:
@@ -475,6 +532,7 @@ class AcquisitionController(QObject):
                         self.writer.close(status=reason)
                     reason = self.writer.completion_status
             finally:
+                self._measurement_settings = None
                 self.writer = None
                 self.active_sequence = None
                 owner.core.register_mda_engine(self.previous_engine)
@@ -484,12 +542,22 @@ class AcquisitionController(QObject):
                 self.panel.lock(False)
                 owner._finish_live_mda_timing(reason)
                 owner.status.setText(f"Status: MDA {reason}")
+                grid_image, self.grid_image = self.grid_image, None
+                if reason == "completed" and grid_image is not None:
+                    run_layer = getattr(getattr(owner, "_lazy_mda_viewer", None), "_run_layer", None)
+                    grid_image.show(owner.viewer, owner.status,
+                                    reference_layer=run_layer[2] if run_layer is not None else None)
         finally:
+            recorder = getattr(self, "_scan_timing", None)
+            if recorder is not None:
+                recorder.close(reason or "finished")
+                self._scan_timing = None
             self._finishing = False
 
     def disconnect(self):
         self.stop() if self.busy else None
         self.owner.core.mda.events.sequenceCanceled.disconnect(self.on_cancel)
+        self.owner.core.mda.events.sequencePauseToggled.disconnect(self.on_pause_toggled)
         self.owner.core.mda.events.sequenceFinished.disconnect(self.finish)
 
 
@@ -501,7 +569,7 @@ def install_unified_mda(owner):
     if owner._unified_mda is not None:
         return owner._unified_mda
 
-    class UnifiedMDAWidget(MultiDWidget):
+    class UnifiedMDAWidget(PositionAxisOrderMixin, AcquisitionSaveDirectoryMixin, MultiDWidget):
         def __init__(self, **kwargs):
             self.targets = []
             self.calibration = {}
@@ -562,7 +630,19 @@ def install_unified_mda(owner):
             self._ready = True
             self.control_btns.cancel_btn.released.disconnect()
             self.control_btns.cancel_btn.released.connect(lambda: owner._acquisition_controller.stop())
-            self.valueChanged.connect(self.update_summary)
+            # Finish checkbox/edit callbacks before compiling the summary, and
+            # coalesce the multiple signals emitted by one native grid edit.
+            self._summary_timer = QTimer(self)
+            self._summary_timer.setSingleShot(True)
+            self._summary_timer.setInterval(150)
+            self._summary_timer.timeout.connect(self.update_summary)
+            # The native timing slot calls value() synchronously on every edit,
+            # including while the Grid checkbox is still delivering its signals.
+            self.valueChanged.disconnect(self._update_time_estimate)
+            self.valueChanged.connect(lambda *_: self._summary_timer.start())
+            copy_exposure = self.channels.toolBar().addAction("Use live exposure")
+            copy_exposure.setToolTip("Copy the current camera exposure to the matching camera channel in this plan")
+            copy_exposure.triggered.connect(self.copy_live_exposure)
             for control in [*owner._mda_extension_panel.findChildren(QWidget), *owner._mda_af_panel.findChildren(QWidget),
                             *owner._raman_settings_panel.findChildren(QWidget)]:
                 for signal in ("valueChanged", "textChanged", "toggled", "currentTextChanged"):
@@ -578,11 +658,39 @@ def install_unified_mda(owner):
                 combo.setCurrentText("tiff-sequence")
 
         def value(self):
-            seq = super().value()
             if not self._ready:
-                return seq
+                return super().value()
             from .autofocus_positions import synchronize_reference_positions
-            seq = synchronize_reference_positions(self, seq)
+            if self.grid_modes.mode != "imaging" or self.tab_wdg.isAxisUsed("g"):
+                # The native builder adds the current stage position when the
+                # table is empty. Attach the grid after both sources of positions
+                # (native builder and reference table) have been resolved.
+                # Raman/galvo use separate plans: never attach their editor's
+                # native grid, which would warn and clear saved absolute XY.
+                read_grid = self.grid_plan.value
+                grid = read_grid() if self.grid_modes.mode == "imaging" else None
+                self.grid_plan.value = lambda: None
+                try:
+                    seq = super().value()
+                finally:
+                    self.grid_plan.value = read_grid
+                seq = synchronize_reference_positions(self, seq)
+                positions = seq.stage_positions
+                if grid is not None and not grid.is_relative:
+                    positions = tuple(
+                        p if p.sequence and p.sequence.grid_plan else p.replace(x=None, y=None)
+                        for p in positions
+                    )
+                seq = seq.replace(grid_plan=grid, stage_positions=positions)
+            else:
+                seq = synchronize_reference_positions(self, super().value())
+            if not self.tab_wdg.isChecked(self.grid_plan) or self.grid_modes.mode != "imaging":
+                seq = seq.replace(grid_plan=None)
+            bounds_focus = self.grid_modes.bounds_focus.settings()
+            if self.grid_modes.mode == "imaging" and not bounds_focus["surface"]:
+                seq = self.grid_modes.focus.apply(seq)
+            imaging_positions = seq.stage_positions
+            seq = self.grid_modes.attached.apply_imaging(seq)
             from .autofocus_references import reference_records
             self.targets = [r for r in self.targets if r.get("role") != "autofocus" or r.get("fixed")]
             if GRID_KEY not in seq.metadata:
@@ -590,10 +698,16 @@ def install_unified_mda(owner):
             metadata = {**deepcopy(self._extra_metadata), **deepcopy(seq.metadata)}
             metadata[METADATA_KEY] = {
                 "grid_mode": self.grid_modes.mode,
+                "imaging_axis_order": self.axis_order.currentText(),
+                "imaging_grid_editor": self.grid_plan.value().model_dump(mode="json"),
+                "imaging_position_list": [p.model_dump(mode="json") for p in imaging_positions],
+                "bounds_focus": bounds_focus,
+                "imaging_grid_focus": self.grid_modes.focus.settings(),
                 "schema_version": 1, "extensions": read_extensions(owner).to_dict(),
                 "targets": deepcopy([r for r in self.targets if r.get("role") != "autofocus" or r.get("fixed")]), "calibration": {
                     **deepcopy(self.calibration),
                     "grid_use_vandermonde": self.grid_use_vandermonde.isChecked(),
+                    "grid_pixel_size_um": self.grid_plan.grid_pixel_size_um.value(),
                 },
             }
             plate_plan = self.stage_positions._plate_plan
@@ -613,11 +727,9 @@ def install_unified_mda(owner):
                     position.model_dump(mode="json") for position in self.stage_positions.value()
                 ]
                 metadata[METADATA_KEY]["grid_positions_enabled"] = bool(self.tab_wdg.isChecked(self.stage_positions))
-                # Dense grids traverse virtual stage positions rather than g.
-                shutter_axes = tuple("p" if axis == "g" else axis
-                                     for axis in seq.keep_shutter_open_across)
-                return seq.replace(metadata=metadata, stage_positions=(), grid_plan=None,
-                                   keep_shutter_open_across=shutter_axes)
+                # iter_grid_events interprets virtual grid positions using g.
+                # Preserve the checkbox axis through saving and acquisition.
+                return seq.replace(metadata=metadata, stage_positions=(), grid_plan=None)
             return seq.replace(metadata=metadata, grid_plan=None if self.grid_modes.mode == "raman" else seq.grid_plan)
 
         def setValue(self, value):
@@ -630,8 +742,15 @@ def install_unified_mda(owner):
             if meta.get("schema_version", 1) != 1:
                 raise ValueError("Unsupported experiment settings version")
             if self._ready:
+                self.grid_plan.grid_pixel_size_um.setValue(meta.get("calibration", {}).get("grid_pixel_size_um", 0))
                 self.grid_modes.restore(value)
-                self.grid_use_vandermonde.setChecked(meta.get("calibration", {}).get("grid_use_vandermonde", True))
+                self.grid_use_vandermonde.setChecked(meta.get("calibration", {}).get("grid_use_vandermonde", False))
+            if meta.get("grid_mode") == "imaging" and "imaging_position_list" in meta:
+                value = value.replace(stage_positions=meta["imaging_position_list"])
+            if meta.get("grid_mode") == "imaging" and meta.get("imaging_axis_order"):
+                # Attached-grid compilation splits axes across parent/child
+                # sequences. Restore the user's full order in the editor.
+                value = value.replace(axis_order=meta["imaging_axis_order"])
             # Import legacy offsets into native channel definitions exactly once.
             offsets = value.metadata.get("channel_z_offsets_um", {})
             if offsets:
@@ -653,10 +772,25 @@ def install_unified_mda(owner):
             ready, self._ready = self._ready, False
             try:
                 super().setValue(value)
+                if hasattr(self, "grid_modes"):
+                    if self.grid_modes.mode == "imaging" and meta.get("imaging_grid_editor"):
+                        self.grid_plan.setValue(MDASequence(grid_plan=meta["imaging_grid_editor"]).grid_plan)
+                    self.tab_wdg.setChecked(self.grid_plan, meta.get("grid_enabled",
+                        GRID_KEY in value.metadata or value.grid_plan is not None))
+                if value.channels and getattr(self, "_channel_exposures", None):
+                    self._channel_exposures.mda_plan_loaded()
                 if hasattr(self, "grid_modes") and self.grid_modes.mode == "raman":
                     self.grid_modes.editor.restore(meta.get("raman_grid_editor"))
                 if GRID_KEY in value.metadata and "grid_positions_enabled" in meta:
                     self.tab_wdg.setChecked(self.stage_positions, meta["grid_positions_enabled"])
+                if meta.get("grid_mode") == "imaging" and meta.get("imaging_axis_order"):
+                    # The grid tab is re-enabled above, after native setValue
+                    # has populated the combo without the attached grid axis.
+                    axes = self.tab_wdg.usedAxes()
+                    order = [axis for axis in meta["imaging_axis_order"] if axis in axes]
+                    if "p" in axes and "p" not in order:
+                        order.insert(order.index("g") if "g" in order else 0, "p")
+                    self.axis_order.setCurrentText("".join(order))
             finally:
                 self._ready = ready
             if self._ready:
@@ -679,6 +813,8 @@ def install_unified_mda(owner):
                 self.grid_modes.restore_regions(value)
                 write_extensions(owner, ext)
                 self.update_summary()
+                if self.grid_modes.mode == "galvo":
+                    self.tab_wdg.setCurrentWidget(self.grid_plan)
 
         def run_mda(self):
             try:
@@ -707,6 +843,8 @@ def install_unified_mda(owner):
             metadata = deepcopy(sequence.metadata)
             metadata.pop(GRID_KEY, None)
             metadata[METADATA_KEY]["targets"] = []
+            metadata[METADATA_KEY]["attached_raman"] = None
+            metadata[METADATA_KEY]["grid_enabled"] = False
             if hasattr(owner, "_reset_grid_regions"):
                 owner._reset_grid_regions()
             # Dense mode maps the native grid shutter axis to virtual positions.
@@ -716,13 +854,31 @@ def install_unified_mda(owner):
                                            keep_shutter_open_across=shutter_axes))
             self.update_summary()
 
+        def copy_live_exposure(self):
+            if owner.core.mda.is_running():
+                return
+            group = owner.core.getChannelGroup()
+            channel = owner.core.getCurrentConfig(group)
+            table = self.channels.table()
+            rows = [i for i in range(table.rowCount())
+                    if table.rowData(i).get("config") == channel
+                    and table.rowData(i).get("group") == group]
+            if channel.upper().startswith("RM") or len(rows) != 1:
+                QMessageBox.information(self, "Live exposure", "Select a live camera channel with one matching MDA row.")
+                return
+            table.setRowData(rows[0], {"exposure": owner.core.getExposure()})
+            self.valueChanged.emit()
+
         def update_summary(self, *_args):
             if not self._ready:
                 return
+            self._summary_timer.stop()
             try:
                 sequence = self.value()
-            except ValueError as error:
-                owner.mda_collection_summary.setText(str(error))
+            except (ValueError, TypeError, RuntimeError) as error:
+                self._duration_label.clear()
+                self._time_warning.hide()
+                owner.mda_collection_summary.setText(f"Cannot preview collection: {error}")
                 return
             from .autofocus_positions import refresh_reference_column
             refresh_reference_column(self, owner)
@@ -732,7 +888,10 @@ def install_unified_mda(owner):
             self._duration_label.setVisible(not dense)
             controller = getattr(owner, "_acquisition_controller", None)
             editable = not self._locked and not (controller and controller.busy)
-            self.stage_positions.setEnabled(editable)
+            galvo = self.grid_modes.mode == "galvo" and self.tab_wdg.isChecked(self.grid_plan)
+            self.stage_positions.setEnabled(editable and not galvo)
+            if galvo and self.tab_wdg.isChecked(self.stage_positions):
+                self.tab_wdg.setChecked(self.stage_positions, False)
             self.grid_plan.setEnabled(editable)
             self.raman_selection_tab.setEnabled(editable)
             self.grid_modes.refresh()
@@ -743,10 +902,18 @@ def install_unified_mda(owner):
                                            if position_owned else "Integrate legacy aiming points into one spectrum.")
             self.update_dense_positions(sequence)
             if dense:
-                count = grid_count(sequence)
+                count = sum(r["x"][2] * r["y"][2] for r in sequence.metadata[GRID_KEY]["regions"])
                 self.grid_summary.setText(f"Dense Raman grid: {count:,} virtual positions. "
                                           "Each row represents a region. Points are generated during acquisition.")
             try:
+                if not dense:
+                    self._time_estimate = sequence.estimate_duration()
+                    self._duration_label.setText(
+                        f"Estimated duration: {format_duration(self._time_estimate.total_duration)}"
+                    )
+                    self._time_warning.setVisible(self._time_estimate.time_interval_exceeded)
+                else:
+                    self._time_warning.hide()
                 plan = prepare_acquisition(sequence, read_extensions(owner), self.targets)
                 self._use_run_folder()
                 self.output_description.setText(
@@ -755,7 +922,8 @@ def install_unified_mda(owner):
                 estimate = estimate_mda_time(plan.sequence, plan.sources, plan.raman_exposure,
                                              plan.raman_planes, plan.image_positions,
                                              point_repeats=plan.extensions.raman.repeats,
-                                             batch=plan.extensions.raman.batch)
+                                             batch=plan.extensions.raman.batch,
+                                             max_events=2000)
                 if dense:
                     self.grid_summary.setText(
                         f"Dense Raman grid: {count:,} virtual positions. "
@@ -791,7 +959,15 @@ def install_unified_mda(owner):
                     self.dense_grid_table.setItem(row, column, QTableWidgetItem(text))
 
     old = get_mda_widget_from_napari(owner.main_window)
-    value = old.value()
+    # The upstream widget starts with a current-position row. Start our editor
+    # without registered positions; users can add or load them explicitly.
+    value = old.value().replace(stage_positions=())
+    # The upstream startup rows use 100 ms and are treated as a loaded plan
+    # below, so apply our BF startup default before binding exposure sync.
+    value = value.replace(channels=[
+        channel.replace(exposure=33.33) if channel.config == "BF" else channel
+        for channel in value.channels
+    ])
     dock = owner.main_window._dock_widgets["MDA"]
     panel = UnifiedMDAWidget(parent=owner.main_window, mmcore=owner.core)
     panel.setValue(value)
@@ -809,6 +985,13 @@ def install_unified_mda(owner):
         "Pause/resume the active MDA between events when supported. This does not "
         "rewrite the prepared lipid-droplet target identities."
     )
+    # Always start a new session here, even if upstream restored an old folder.
+    panel.save_info.save_dir.setText(DEFAULT_SAVE_DIRECTORY)
+    panel._channel_exposures = getattr(owner.main_window, "_raman_channel_exposures", None)
+    if panel._channel_exposures is not None:
+        panel._channel_exposures.bind_mda(panel.channels, loaded=bool(value.channels))
+    panel.stage_positions.setValue(())
+    panel.tab_wdg.setChecked(panel.stage_positions, False)
     dock.setWidget(panel)
     old._disconnect()
     old.control_btns._disconnect()

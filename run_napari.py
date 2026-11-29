@@ -19,12 +19,25 @@ for component in (
         sys.path.insert(0, path)
 
 APP_ID = "avantikan7.LipidDropImaging.Adipocyte"
-LAUNCHER_PATH = WORKSPACE / "LipidDropImaging.exe"
+LAUNCHER_PATH = WORKSPACE / "LipidDropImaging-next.exe"
+if not LAUNCHER_PATH.exists():
+    LAUNCHER_PATH = WORKSPACE / "LipidDropImaging.exe"
 
 if sys.platform == "win32":
     import ctypes
 
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+
+# The Windows desktop launcher has no console. Give napari and its readers
+# writable streams before they install progress and notification handlers.
+if sys.stdout is None or sys.stderr is None:
+    log_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LipidDrop" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stream = (log_dir / "desktop.log").open("a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
 
 from napari_raman_widget.logging_config import configure_pymmcore_process_log
 
@@ -163,5 +176,6 @@ if __name__ == "__main__":
         ),
     )
 
+    QTimer.singleShot(0, widget.connect)
     napari.run()
 

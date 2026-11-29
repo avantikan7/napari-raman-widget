@@ -61,6 +61,14 @@ class LazyMDAViewer:
         from raman_mda_engine.grid_plan import GRID_KEY, grid_count
 
         sizes = dict(getattr(sequence, "sizes", {}))
+        # useq reports only this sequence's own dimensions, but events from
+        # position subsequences retain their grid/channel/z/time indices.
+        # Allocate the largest extent on each axis without enumerating frames.
+        for position in getattr(sequence, "stage_positions", ()):
+            sub_sequence = getattr(position, "sequence", None)
+            if sub_sequence is not None:
+                for axis, size in self._storage_sizes(sub_sequence).items():
+                    sizes[axis] = max(sizes.get(axis, 0), size)
         if GRID_KEY in getattr(sequence, "metadata", {}):
             sizes["p"] = grid_count(sequence)
         # Napari shares dimensions between layers, aligned from the right.
@@ -127,13 +135,20 @@ class LazyMDAViewer:
         if pixel_size:
             scale[-2:] = [pixel_size, pixel_size]
         channel_summary = ", ".join(channel_labels) or "Camera"
+        # Grid scans use the live spatial Raman map as their primary display.
+        # This shared stack includes the rendered spectra and can be enabled manually.
+        from raman_mda_engine.grid_plan import GRID_KEY
         layer = self.viewer.add_image(
             array,
             name=f"MDA ({channel_summary})",
-            visible=True,
+            visible=GRID_KEY not in sequence.metadata,
             scale=scale,
             metadata=metadata,
         )
+        # Match napari's "continuous" contrast mode. The stack starts empty,
+        # and camera frames and rendered Raman plots have different ranges.
+        # Recalculate from each displayed slice, including when browsing later.
+        layer._keep_auto_contrast = True
         axis_labels = [*axes, "y", "x"]
         if len(self.viewer.dims.axis_labels) == len(axis_labels):
             self.viewer.dims.axis_labels = axis_labels

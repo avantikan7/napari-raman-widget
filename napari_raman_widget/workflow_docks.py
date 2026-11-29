@@ -6,6 +6,8 @@ acquisition setup, saving, autofocus, Run, and Cancel.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
     QDockWidget,
@@ -16,6 +18,8 @@ from qtpy.QtWidgets import (
     QMainWindow,
     QScrollArea,
     QTabWidget,
+    QTabBar,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -118,11 +122,36 @@ def refresh_control_hub(owner) -> None:
             objective_label = str(owner.core.getStateLabel("Objective") or "")
         except Exception:
             objective_label = ""
+    # CMMCorePlus records the most recently loaded config independently of
+    # the path currently typed into LipidDrop's loading field.
+    selected_cfg_widget = getattr(owner, "cfg_path", None)
+    selected_cfg = selected_cfg_widget.text().strip() if selected_cfg_widget is not None else ""
+    loaded_cfg = ""
+    if connected:
+        config_reader = getattr(owner.core, "systemConfigurationFile", None)
+        if callable(config_reader):
+            try:
+                loaded_cfg = str(config_reader() or "")
+            except Exception:
+                loaded_cfg = ""
+        if not loaded_cfg:
+            loaded_cfg = str(getattr(owner, "mm_config", "") or "")
+    if loaded_cfg:
+        same_config = bool(selected_cfg) and Path(loaded_cfg).as_posix().casefold() == Path(selected_cfg).as_posix().casefold()
+        config_text = f"{Path(loaded_cfg).name} · loaded" if same_config else f"Different file loaded: {Path(loaded_cfg).name}"
+        config_level = "ready" if same_config else "attention"
+    elif selected_cfg:
+        config_text = "File selected · not loaded"
+        config_level = "attention" if connected else "inactive"
+    else:
+        config_text = "No config selected"
+        config_level = "attention" if connected else "inactive"
+
     objective_ready = bool(connected and objective_index)
     objective_text = (
         f"{objective_label} · index {objective_index}"
         if objective_label and objective_label != objective_index
-        else (f"Index {objective_index}" if objective_index else "Connect microscope")
+        else (f"Index {objective_index}" if objective_index else ("Objective readback unavailable" if connected else "Connect microscope"))
     )
 
     # Loading a selected Vandermonde model is a read-only file operation. Keep
@@ -177,6 +206,12 @@ def refresh_control_hub(owner) -> None:
         )
         _set_status_row(
             owner,
+            "config",
+            config_text,
+            config_level,
+        )
+        _set_status_row(
+            owner,
             "objective",
             objective_text,
             "ready" if objective_ready else "inactive",
@@ -216,6 +251,7 @@ def refresh_control_hub(owner) -> None:
     if label is not None:
         label.setText(
             f"Microscope: {'Connected' if connected else 'Offline'}\n"
+            f"Config: {config_text}\n"
             f"Objective: {objective_text}\n"
             f"Pixel→stage: {calibration_text}\n"
             f"3D LD targeting: {fixed_targets} selected | "
@@ -290,6 +326,11 @@ def tabify_shared_mda(owner) -> bool:
     main_window.tabifyDockWidget(live, mda_dock)
     main_window.setTabPosition(Qt.RightDockWidgetArea, QTabWidget.North)
     mda_dock.show()
+    for bar in main_window.findChildren(QTabBar):
+        titles = [bar.tabText(i).replace("&", "") for i in range(bar.count())]
+        if all(title in titles for title in ("Raman", "MDA", "3D LD Targeting", "LD Tracking")):
+            bar.moveTab(titles.index("MDA"), titles.index("Raman") + 1)
+            break
     anchor.raise_()
     return True
 
@@ -326,17 +367,35 @@ def build_control_hub(owner) -> QGroupBox:
     box = QGroupBox("LipidDrop status")
     layout = QVBoxLayout(box)
 
-    note = QLabel(
-        "Use the dock tabs above: Raman | 3D LD Targeting | LD Tracking | MDA. "
-        "Workflows stay docked in one pane; no dragging is required."
-    )
-    note.setWordWrap(True)
-    note.setToolTip(
-        "3D LD Targeting and LD Tracking are biological-analysis workspaces. "
-        "MDA remains Jeff's unchanged acquisition workspace. Switching tabs "
-        "never moves the stage, galvo, objective, shutter, filter, or laser."
-    )
-    layout.addWidget(note)
+    def open_step(step):
+        if step in (2, 6):
+            show_shared_mda(owner)
+        elif step in (3, 4):
+            _show_dock(owner, "_fixed_workflow_dock")
+            scroll = owner._fixed_workflow_scroll
+            group = next((g for g in scroll.findChildren(QGroupBox)
+                          if g.title().startswith("2 - Segment" if step == 3 else "4 - Target")), None)
+            if group is not None:
+                scroll.ensureWidgetVisible(group)
+        elif step == 7:
+            _show_dock(owner, "_live_workflow_dock")
+        else:
+            title = "Loading" if step == 1 else "Pixel-to-stage calibration"
+            for group in owner.findChildren(QGroupBox):
+                if group.title() == title:
+                    group.setChecked(True)
+                    for scroll in owner.findChildren(QScrollArea):
+                        if scroll.isAncestorOf(group):
+                            scroll.ensureWidgetVisible(group)
+                    break
+
+    steps = QGridLayout()
+    for index, title in enumerate(("Startup", "Acquire fluorescence", "Segment and review",
+                                   "Preview targets", "Stage calibration", "Raman MDA", "Live tracking"), 1):
+        button = QPushButton(f"{index}. {title}")
+        button.clicked.connect(lambda checked=False, step=index: open_step(step))
+        steps.addWidget(button, (index-1)//2, (index-1)%2)
+    layout.addLayout(steps)
 
     card = QFrame()
     card.setObjectName("lipiddropReadinessCard")
@@ -382,10 +441,11 @@ def build_control_hub(owner) -> QGroupBox:
         }
 
     add_row(0, "microscope", "Microscope", "Connection state only; this indicator never connects or moves hardware.")
-    add_row(1, "objective", "Objective", "Active objective reported by the connected IX83 configuration.")
-    add_row(2, "calibration", "Pixel→stage", "Whether a current-objective Vandermonde calibration is loaded.")
-    add_row(3, "targets", "3D LD targeting", "Number of reviewed 3D LD targets and whether they have been handed to MDA.", True)
-    add_row(4, "tracking", "LD tracking", "Whether T0 identities exist and whether revisit targets have been handed to MDA.", True)
+    add_row(1, "config", "MM config", "Shows the actual last loaded Micro-Manager configuration, not merely the selected path.")
+    add_row(2, "objective", "Objective", "Active objective reported by the connected IX83 configuration.")
+    add_row(3, "calibration", "Pixel→stage", "Whether a current-objective Vandermonde calibration is loaded.")
+    add_row(4, "targets", "3D LD targeting", "Number of reviewed 3D LD targets and whether they have been handed to MDA.", True)
+    add_row(5, "tracking", "LD tracking", "Whether T0 identities exist and whether revisit targets have been handed to MDA.", True)
     layout.addWidget(card)
 
     # Retain a hidden text representation for minimal test stubs and accessibility.

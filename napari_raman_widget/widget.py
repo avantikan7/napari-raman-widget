@@ -7,7 +7,8 @@ from pathlib import Path
 import xarray as xr
 import napari
 import numpy as np
-from qtpy.QtCore import QEvent, QTimer, Qt, QUrl, Slot
+from superqt import QToggleSwitch
+from qtpy.QtCore import QEvent, QSettings, QTimer, Qt, QUrl, Slot
 from qtpy.QtGui import QDesktopServices
 from qtpy.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
@@ -19,8 +20,9 @@ from .acquisition_viewer import LargeAcquisitionViewerWindow
 from .field_help import apply_tooltips
 from .log_window import LogWindow, _StdoutRedirector
 from .lazy_visualization import install_lazy_mda_viewer
-from .live_preview import install_live_preview_channel_lock
+from .live_preview import ensure_preview_layer, install_live_preview_channel_lock, install_preview_scale_bar
 from .loading_paths import LOADING_PATHS
+from .laser_source import LaserSource, set_laser_shutter
 from .mda_timing import (
     IMAGING_FRAME_OVERHEAD_S,
     RAMAN_POINT_OVERHEAD_S,
@@ -35,11 +37,28 @@ from .plot_windows import (
     CalibrationPlotWindow, GridScanPlotWindow, ReferenceSpectraWindow,
     SpectrumWindow,
 )
-from .ui_helpers import make_collapsible
+from .ui_helpers import SpinBoxWheelFilter, defer_napari_notification_focus, make_collapsible
 
 
 DEFAULT_LIGHTFIELD_CONFIG = LOADING_PATHS["LIGHTFIELD_EXPERIMENT_PATH"]
 DEFAULT_BEAM_CENTER_XY = (512.0, 512.0)
+
+
+def _galvo_settings():
+    return QSettings("CNS", "napari-raman-widget")
+
+
+def _load_galvo_center():
+    value = _galvo_settings().value("galvo/center_volts")
+    try:
+        volts = np.asarray(value, dtype=float)
+        if volts.shape == (2,) and np.all(np.isfinite(volts)):
+            return volts
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
 ND_FILTER_DEVICE = "DigitalIO"
 ND_FILTER_MASK = 1 << 1  # Dev1/port0/line1
 STAGE_DRAG_INTERVAL_MS = 100
@@ -118,6 +137,28 @@ def _cellpose_diameter(value):
     """Convert the GUI diameter to the value expected by Cellpose."""
     diameter = float(value)
     return None if diameter == 0 else diameter
+
+
+def _configure_z_stage_step():
+    """Use a 1 um default for Z buttons, including after config reloads."""
+    from napari_micromanager._gui_objects._toolbar import DOCK_WIDGETS
+    from pymmcore_plus import DeviceType
+    from pymmcore_widgets import StageWidget
+
+    stages_class, icon = DOCK_WIDGETS["Stages Control"]
+    if getattr(stages_class, "_raman_z_step_configured", False):
+        return
+
+    class RamanStagesWidget(stages_class):
+        _raman_z_step_configured = True
+
+        def _on_cfg_loaded(self):
+            super()._on_cfg_loaded()
+            for stage in self.findChildren(StageWidget):
+                if stage._dtype == DeviceType.Stage:
+                    stage.setStep(1.0)
+
+    DOCK_WIDGETS["Stages Control"] = (RamanStagesWidget, icon)
 
 
 def _uncheck_stage_polling(main_window):
@@ -219,11 +260,22 @@ def _cell_layer_metadata(sources):
 class HardwareWidget(QWidget):
     def __init__(self, viewer: napari.Viewer):
         super().__init__()
+        self._spin_box_wheel_filter = SpinBoxWheelFilter(self)
+        QApplication.instance().installEventFilter(self._spin_box_wheel_filter)
+        defer_napari_notification_focus()
         self.viewer = viewer
+        self._raman_focus = None
         self.core = None
+        self._configuration_load_failed = False
+        self._configuration_loader = None
+        self._connection_steps = set()
+        self._connection_attempt = 0
         self.collector = None
+        self._pending_collector = None
         self.daq = None
+        self._laser_source = None
         self.transformer = None
+        self._saved_galvo_center = _load_galvo_center()
         self.vandermonde = None
         self.vandermonde_objective = None
         self.vandermonde_path = None
@@ -256,6 +308,11 @@ class HardwareWidget(QWidget):
         self.px2stage_xy = None
         self.px2stage_objective = None
         self.mm_config = None
+        # Read-only refresh: objective changes made in Jeff's native selector
+        # do not always emit an event that our status pane receives.
+        self._status_refresh_timer = QTimer(self)
+        self._status_refresh_timer.setInterval(3000)
+        self._status_refresh_timer.timeout.connect(self._refresh_status_from_core)
         self._shutter_return_channel = "BF"
         self._stage_drag_active = False
         self._stage_drag_anchor_yx = None
@@ -382,22 +439,50 @@ class HardwareWidget(QWidget):
         self.center_laser_btn.clicked.connect(self.center_laser)
         hardware_layout.addWidget(self.center_laser_btn)
 
+        focus_row = QHBoxLayout()
+        self.center_raman_focus_btn = QPushButton("Center Raman focus marker")
+        self.center_raman_focus_btn.clicked.connect(self.center_raman_focus)
+        self.save_raman_focus_btn = QPushButton("Save Raman focus")
+        self.save_raman_focus_btn.setToolTip(
+            "Save the Raman focus point position for future sessions. "
+            "Drag the point to adjust it; this marker does not move hardware."
+        )
+        self.save_raman_focus_btn.clicked.connect(self.save_raman_focus)
+        self.center_raman_focus_btn.setEnabled(False)
+        self.save_raman_focus_btn.setEnabled(False)
+        focus_row.addWidget(self.center_raman_focus_btn)
+        focus_row.addWidget(self.save_raman_focus_btn)
+        hardware_layout.addLayout(focus_row)
+
         galvo_row = QHBoxLayout()
         self.galvo_x_input = QDoubleSpinBox()
         self.galvo_y_input = QDoubleSpinBox()
         for axis, control in (("X", self.galvo_x_input), ("Y", self.galvo_y_input)):
             control.setDecimals(4)
-            control.setRange(-1.6, 1.6)
+            control.setRange(float("-inf"), float("inf"))
             control.setSingleStep(0.001)
             control.setSuffix(" V")
             control.setKeyboardTracking(False)
-            control.setToolTip("Manual galvo voltage; press Apply galvo voltage to move.")
+            control.setToolTip("Changes take effect while Apply galvo voltage is on.")
+            control.valueChanged.connect(self.apply_galvo_voltage)
             galvo_row.addWidget(QLabel(f"Galvo {axis}:"))
             galvo_row.addWidget(control)
         hardware_layout.addLayout(galvo_row)
-        self.apply_galvo_btn = QPushButton("Apply galvo voltage")
+        self.apply_galvo_btn = QToggleSwitch("Apply galvo voltage")
+        self.apply_galvo_btn.setToolTip(
+            "On applies X/Y edits. Off holds the last applied voltages."
+        )
         self.apply_galvo_btn.clicked.connect(self.apply_galvo_voltage)
         hardware_layout.addWidget(self.apply_galvo_btn)
+        self.save_galvo_center_btn = QPushButton("Save galvo center")
+        self.save_galvo_center_btn.setToolTip(
+            "Remember the entered X/Y voltages for Center laser and future connections. "
+            "Saving does not move the mirrors."
+        )
+        self.save_galvo_center_btn.clicked.connect(self.save_galvo_center)
+        hardware_layout.addWidget(self.save_galvo_center_btn)
+        if self._saved_galvo_center is not None:
+            self._reset_galvo_voltage_inputs()
 
         drag_row = QHBoxLayout()
         self.drag_stage_btn = QPushButton("Drag image to move stage")
@@ -434,9 +519,17 @@ class HardwareWidget(QWidget):
         z_scroll_row.addWidget(self.stage_z_scroll_label)
         hardware_layout.addLayout(z_scroll_row)
 
+        source_row = QHBoxLayout()
+        source_row.addWidget(QLabel("Laser source:"))
+        self.laser_source_toggle = QToggleSwitch("Off")
+        self.laser_source_toggle.setAccessibleName("Laser source")
+        self.laser_source_toggle.clicked.connect(self._toggle_laser_source)
+        source_row.addWidget(self.laser_source_toggle)
+        hardware_layout.addLayout(source_row)
+
         shutter_row = QHBoxLayout()
         shutter_row.addWidget(QLabel("Laser shutter:"))
-        self.open_shutter_btn = QPushButton("Open (RM)")
+        self.open_shutter_btn = QPushButton("Open")
         self.close_shutter_btn = QPushButton("Close")
         self.open_shutter_btn.clicked.connect(
             lambda _checked=False: self._set_laser_shutter(True)
@@ -450,16 +543,16 @@ class HardwareWidget(QWidget):
 
         filter_row = QHBoxLayout()
         filter_row.addWidget(QLabel("ND filter:"))
-        self.open_filter_btn = QPushButton("Open (remove)")
-        self.close_filter_btn = QPushButton("Close (insert)")
-        self.open_filter_btn.clicked.connect(
-            lambda _checked=False: self._set_nd_filter(True)
+        self.insert_filter_btn = QPushButton("Insert")
+        self.remove_filter_btn = QPushButton("Remove")
+        self.insert_filter_btn.clicked.connect(
+            lambda _checked=False: self._set_nd_filter(inserted=True)
         )
-        self.close_filter_btn.clicked.connect(
-            lambda _checked=False: self._set_nd_filter(False)
+        self.remove_filter_btn.clicked.connect(
+            lambda _checked=False: self._set_nd_filter(inserted=False)
         )
-        filter_row.addWidget(self.open_filter_btn)
-        filter_row.addWidget(self.close_filter_btn)
+        filter_row.addWidget(self.insert_filter_btn)
+        filter_row.addWidget(self.remove_filter_btn)
         hardware_layout.addLayout(filter_row)
 
         self.laser_autofocus_btn = QPushButton(
@@ -1419,8 +1512,19 @@ class HardwareWidget(QWidget):
         # attach hover help text to every field
         apply_tooltips(self)
         self._napari_window = getattr(self.viewer.window, "_qt_window", None)
+        from .stage_status import StageStatusLabel, TemperatureStatusLabel
+
+        self._stage_status_label = StageStatusLabel(self)
+        self._temperature_status_label = TemperatureStatusLabel(self)
+        self._temperature_status_label.alarm.connect(self._on_temperature_alarm)
+        self._temperature_warning = None
+        self._temperature_preview = None
+        self._quitting = False
+        self._start_temperature_preview()
         if self._napari_window is not None:
             self._napari_window.installEventFilter(self)
+            self._napari_window.statusBar().insertWidget(0, self._stage_status_label)
+            self._napari_window.statusBar().insertWidget(1, self._temperature_status_label)
         # Intercept wheel input before Vispy zooms or napari changes slices.
         qt_viewer = getattr(self.viewer.window, "_qt_viewer", None)
         canvas = getattr(qt_viewer, "canvas", None)
@@ -1595,6 +1699,16 @@ class HardwareWidget(QWidget):
             return None
         try:
             objective = str(int(self.core.getState("Objective")))
+            for selector in getattr(self, "_toolbar_objectives", ()):
+                if getattr(selector, "_objective_device", None) != "Objective":
+                    continue
+                combo = getattr(selector._combo, "_combo", None)
+                if combo is not None and combo.currentText() != self.core.getStateLabel("Objective"):
+                    self._set_objective_combo([], placeholder="(index unavailable)")
+                    self.vandermonde = None
+                    self.vandermonde_objective = None
+                    self.vandermonde_path = None
+                    return None
         except Exception as e:
             print(f"[objective index] {e}")
             return None
@@ -1603,6 +1717,18 @@ class HardwareWidget(QWidget):
             self._set_objective_combo([objective], current=objective)
             self.objective_combo.setEnabled(False)
         return objective
+
+    def _refresh_status_from_core(self):
+        """Poll status metadata while idle; never actuate microscope hardware."""
+        if self.core is None:
+            return
+        try:
+            if self.core.mda.is_running():
+                return  # Don't query the core during an acquisition.
+        except (AttributeError, RuntimeError):
+            pass
+        from .workflow_docks import refresh_control_hub
+        refresh_control_hub(self)
 
     def _on_status_property_changed(self, device, prop, *_args):
         """Keep objective/calibration readiness synchronized without motion."""
@@ -1708,33 +1834,85 @@ class HardwareWidget(QWidget):
                 np.ascontiguousarray(volts[0]),
                 auto_start=True,
             )
+        self.apply_galvo_btn.setChecked(False)
         return volts[0]
 
     def _reset_galvo_voltage_inputs(self):
-        """Default manual inputs to the loaded calibration's beam center."""
+        """Restore the saved center, falling back to the calibration center."""
+        saved = getattr(self, "_saved_galvo_center", None)
+        if saved is not None:
+            self.galvo_x_input.setValue(float(saved[0]))
+            self.galvo_y_input.setValue(float(saved[1]))
+            return
         center_x, center_y = DEFAULT_BEAM_CENTER_XY
         volts = np.asarray(self._pt_to_volts(np.array([center_y, center_x])))
         if volts.shape != (1, 2) or not np.all(np.isfinite(volts)):
             raise ValueError("Transformer must return one finite X/Y voltage pair")
-        if np.any(np.abs(volts) > 1.6):
-            raise ValueError("Calibrated center exceeds the +/-1.6 V galvo limit")
         self.galvo_x_input.setValue(float(volts[0, 0]))
         self.galvo_y_input.setValue(float(volts[0, 1]))
 
+    def center_raman_focus(self):
+        if self._raman_focus is None:
+            return
+        self._raman_focus.center()
+        self.status.setText("Status: Raman focus marker centered")
+
+    def save_raman_focus(self):
+        if self._raman_focus is None:
+            return
+        try:
+            y, x = self._raman_focus.save()
+            self.status.setText(f"Status: Raman focus saved [X={x:.2f}, Y={y:.2f}]")
+        except Exception as e:
+            self.status.setText(f"Status: saving Raman focus failed -- {e}")
+
+    def save_galvo_center(self):
+        """Persist the entered center without commanding hardware motion."""
+        try:
+            volts = np.array([self.galvo_x_input.value(), self.galvo_y_input.value()])
+            if not np.all(np.isfinite(volts)):
+                raise ValueError("Galvo voltages must be finite")
+            settings = _galvo_settings()
+            settings.setValue("galvo/center_volts", volts.tolist())
+            settings.sync()
+            if settings.status() != QSettings.NoError:
+                raise OSError("Could not write galvo center settings")
+            self._saved_galvo_center = volts
+            self.status.setText(
+                f"Status: galvo center saved [X={volts[0]:.4f}, Y={volts[1]:.4f} V]"
+            )
+        except Exception as e:
+            self.status.setText(f"Status: saving galvo center failed -- {e}")
+
+    def _aim_at_saved_galvo_center(self):
+        volts = np.asarray(self._saved_galvo_center, dtype=float)
+        set_position = getattr(self.daq, "set_galvo_position", None)
+        if callable(set_position):
+            set_position(volts)
+        else:
+            self.daq.galvo.stop()
+            self.daq.galvo.write(np.ascontiguousarray(volts), auto_start=True)
+        self.apply_galvo_btn.setChecked(False)
+        return volts
+
     def apply_galvo_voltage(self):
-        """Hold the galvos at the manually entered X/Y voltages."""
+        """On-demand analog outputs hold their last write until changed."""
+        if not self.apply_galvo_btn.isChecked():
+            return
         if self.core is None or self.daq is None:
+            self.apply_galvo_btn.setChecked(False)
             self.status.setText("Status: not connected")
             return
         mda = getattr(self.core, "mda", None)
         is_running = getattr(mda, "is_running", False)
         if is_running() if callable(is_running) else bool(is_running):
+            self.apply_galvo_btn.setChecked(False)
             self.status.setText("Status: stop the active MDA before adjusting galvo voltage")
             return
         try:
             volts = np.array([self.galvo_x_input.value(), self.galvo_y_input.value()])
-            if not np.all(np.isfinite(volts)) or np.any(np.abs(volts) > 1.6):
-                raise ValueError("Galvo voltages must be finite and within +/-1.6 V")
+            if not np.all(np.isfinite(volts)):
+                raise ValueError("Galvo voltages must be finite")
             set_position = getattr(self.daq, "set_galvo_position", None)
             if callable(set_position):
                 set_position(volts)
@@ -1745,14 +1923,15 @@ class HardwareWidget(QWidget):
                 f"Status: galvo position set [X={volts[0]:.4f}, Y={volts[1]:.4f} V]"
             )
         except Exception as e:
+            self.apply_galvo_btn.setChecked(False)
             self.status.setText(f"Status: galvo adjustment failed -- {e}")
 
     def center_laser(self):
-        """Hold the laser at the same calibrated center used on connection."""
+        """Hold the laser at the saved or calibrated center used on connection."""
         if self.core is None or self.daq is None:
             self.status.setText("Status: not connected")
             return
-        if self.transformer is None:
+        if self.transformer is None and getattr(self, "_saved_galvo_center", None) is None:
             self.status.setText("Status: no transformer loaded")
             return
 
@@ -1764,6 +1943,13 @@ class HardwareWidget(QWidget):
 
         center_x, center_y = DEFAULT_BEAM_CENTER_XY
         try:
+            if getattr(self, "_saved_galvo_center", None) is not None:
+                volts = self._aim_at_saved_galvo_center()
+                self._reset_galvo_voltage_inputs()
+                self.status.setText(
+                    f"Status: laser at saved center [X={volts[0]:.4f}, Y={volts[1]:.4f} V]"
+                )
+                return
             volts = self._aim_beam_at_pixel(center_x, center_y)
             self._reset_galvo_voltage_inputs()
             self.status.setText(
@@ -1776,13 +1962,13 @@ class HardwareWidget(QWidget):
     def _find_points_layer(self):
         """Return the active Points layer, or the most recent one."""
         active = self.viewer.layers.selection.active
-        if isinstance(active, napari.layers.Points):
+        if isinstance(active, napari.layers.Points) and not active.metadata.get("raman_focus_marker"):
             return active
         return next(
             (
                 layer
                 for layer in reversed(self.viewer.layers)
-                if isinstance(layer, napari.layers.Points)
+                if isinstance(layer, napari.layers.Points) and not layer.metadata.get("raman_focus_marker")
             ),
             None,
         )
@@ -2249,6 +2435,7 @@ class HardwareWidget(QWidget):
         events.sequenceStarted.connect(self._on_mda_started_uncheck_stage_polling)
         events.sequenceCanceled.connect(self._on_raman_mda_canceled)
         events.sequenceFinished.connect(self._on_raman_mda_finished)
+        events.sequenceFinished.connect(self._restore_laser_source_after_mda)
         events.frameReady.connect(self._on_mda_frame_completed)
         self._mda_completion_events = events
 
@@ -2261,6 +2448,7 @@ class HardwareWidget(QWidget):
             (events.sequenceStarted, self._on_mda_started_uncheck_stage_polling),
             (events.sequenceCanceled, self._on_raman_mda_canceled),
             (events.sequenceFinished, self._on_raman_mda_finished),
+            (events.sequenceFinished, self._restore_laser_source_after_mda),
             (events.frameReady, self._on_mda_frame_completed),
         )
         for signal, callback in connections:
@@ -2270,8 +2458,17 @@ class HardwareWidget(QWidget):
                 pass
         self._mda_completion_events = None
 
+    def _restore_laser_source_after_mda(self, *_args):
+        if self._laser_source is not None:
+            try:
+                self._laser_source.restore_after_mda()
+            except Exception as error:
+                self.status.setText(f"Status: could not restore laser source -- {error}")
+                print(f"[laser source] MDA cleanup failed: {error}")
+
     def _on_mda_started_uncheck_stage_polling(self, *_args):
         """Prevent the stage-position timer from contending with an MDA."""
+        self.apply_galvo_btn.setChecked(False)
         _uncheck_stage_polling(self.main_window)
 
     def _connect_raman_visualization(self, engine):
@@ -2294,7 +2491,19 @@ class HardwareWidget(QWidget):
     def _on_raman_spectra_ready(
         self, event, spectra, points, which, _exposure
     ):
+        from raman_mda_engine.scan_timing import timing_span
+        controller = getattr(self, "_acquisition_controller", None)
+        self._scan_timing = getattr(controller, "_scan_timing", None)
+        emitted = getattr(event, "metadata", {}).get("scan_timing_emitted_at")
+        if self._scan_timing is not None and emitted is not None:
+            self._scan_timing.record("gui.delivery_latency", emitted, time.perf_counter(),
+                                     exclusive=0, index=event.index)
+        with timing_span(self, "gui.raman_callback", event):
+            return self._display_raman_spectra(event, spectra, points, which, _exposure)
+
+    def _display_raman_spectra(self, event, spectra, points, which, _exposure):
         """Add the spectrum image at RM's index in the shared MDA stack."""
+        from raman_mda_engine.scan_timing import timed_call
         policy = (getattr(getattr(event, "sequence", None), "metadata", {}) or {}).get(
             "raman_positions", {}).get(str(event.index.get("p", 0)), {})
         batch = (policy.get("mode") == "integrated_batch" if policy else
@@ -2303,15 +2512,19 @@ class HardwareWidget(QWidget):
             "raman_batch" if batch else "raman", _exposure,
             len(np.atleast_2d(spectra)), event,
         )
+        controller = getattr(self, "_acquisition_controller", None)
+        grid_image = getattr(controller, "grid_image", None)
+        if grid_image is not None:
+            grid_image.add(event, spectra)
         if self._lazy_mda_viewer is None:
             return
         try:
-            wavenumbers = self.collector.get_wavenumbers(
+            wavenumbers = timed_call(self, "gui.read_calibration", self.collector.get_wavenumbers,
                 np.asarray(spectra).shape[-1]
             )
         except Exception:
             wavenumbers = None
-        self._lazy_mda_viewer.add_raman_spectrum(
+        timed_call(self, "gui.spectrum_view", self._lazy_mda_viewer.add_raman_spectrum,
             event,
             spectra,
             wavenumbers,
@@ -2565,8 +2778,18 @@ class HardwareWidget(QWidget):
 
     # -------- loading actions --------
     def connect(self):
-        self.status.setText("Status: connecting...")
+        if self.core is not None and (
+            self.core.mda.is_running()
+            or (self._acquisition_controller is not None and self._acquisition_controller.busy)
+        ):
+            self.status.setText("Status: stop acquisition before retrying connection")
+            return
+        self._connection_attempt += 1
+        attempt = self._connection_attempt
+        self.status.setText(f"Status: connection attempt {attempt}...")
+        self.connect_btn.setEnabled(False)
         self.repaint()
+        retry_errors = []
 
         try:
             from pymmcore_plus import CMMCorePlus
@@ -2576,65 +2799,122 @@ class HardwareWidget(QWidget):
                 PrincetonSpectraCollector = None
             from cns_control.coordtransformer import CoordTransformer
 
-            self.core = CMMCorePlus.instance()
-
-            from cns_control.utils import stop_live_acquisitions
-            stop_live_acquisitions(self.core)
-            _uncheck_stage_polling(self.main_window)
-            try:
-                self.core.unloadAllDevices()
+            if self._laser_source is None:
+                self.laser_source_toggle.setEnabled(False)
+            if self.core is None:
+                self.core = CMMCorePlus.instance()
+            if "reset" not in self._connection_steps:
+                self._stage_status_label.unbind()
+                from cns_control.utils import stop_live_acquisitions
+                stop_live_acquisitions(self.core)
+                _uncheck_stage_polling(self.main_window)
+                if self._laser_source is None:
+                    self.core.unloadAllDevices()
+                else:
+                    for device in reversed(list(self.core.getLoadedDevices())):
+                        if device not in ("Core", "DigitalIO"):
+                            self.core.unloadDevice(device)
                 time.sleep(0.5)
-            except Exception:
-                pass
+                self._connection_steps.add("reset")
 
             cfg = self.cfg_path.text().strip()
-            if cfg:
-                self.core.loadSystemConfiguration(cfg)
+            if self._configuration_loader is not None and (
+                Path(cfg).expanduser().resolve() != self._configuration_loader.path
+            ):
+                raise ValueError("Disconnect before choosing a different microscope configuration")
+            if cfg and "configuration" not in self._connection_steps:
+                try:
+                    from .hardware_connection import ResumableConfiguration
+                    if self._configuration_loader is None:
+                        self._configuration_loader = ResumableConfiguration(cfg)
+                    def progress(message):
+                        self.status.setText(f"Status: attempt {attempt} — {message}")
+                        self.status.repaint()
+                    self._configuration_loader.on_progress = progress
+                    self._configuration_loader.resume(self.core, cfg, laser=self._laser_source)
+                except Exception:
+                    # The body may already be initialized when a camera fails.
+                    self._configuration_load_failed = True
+                    raise
+                self._configuration_load_failed = False
                 self.mm_config = cfg
+                self._connection_steps.add("configuration")
+            if cfg and "channel warm-up" not in self._connection_steps:
                 try:
                     self.core.setConfig("Channel", "GFP")
                     time.sleep(1)
                     self.core.setConfig("Channel", "BF")
+                    self._connection_steps.add("channel warm-up")
                 except Exception as e:
                     print(f"[channel warm-up] {e}")
+                    retry_errors.append(f"channel warm-up: {e}")
 
-            try:
-                # pymmcore-widgets uses the Qt 6 locations for these classes.
-                # Expose their Qt 5 locations before napari imports the plugin.
-                from qtpy import QtGui, QtWidgets
+            if "micromanager" not in self._connection_steps:
+                try:
+                    # pymmcore-widgets uses the Qt 6 locations for these classes.
+                    # Expose their Qt 5 locations before napari imports the plugin.
+                    from qtpy import QtGui, QtWidgets
 
-                for name in (
-                    "QAction",
-                    "QActionGroup",
-                    "QUndoCommand",
-                    "QUndoStack",
-                ):
-                    if not hasattr(QtGui, name):
-                        setattr(QtGui, name, getattr(QtWidgets, name))
+                    for name in (
+                        "QAction",
+                        "QActionGroup",
+                        "QUndoCommand",
+                        "QUndoStack",
+                    ):
+                        if not hasattr(QtGui, name):
+                            setattr(QtGui, name, getattr(QtWidgets, name))
 
-                _enable_raman_mda_options()
-                result = self.viewer.window.add_plugin_dock_widget(
-                    "napari-micromanager"
-                )
-                if isinstance(result, tuple) and len(result) >= 2:
-                    self.main_window = result[1]
-                    install_live_preview_channel_lock(self.main_window, self.core)
-                    self._lazy_mda_viewer = install_lazy_mda_viewer(
-                        self.main_window, self.core, self.viewer
-                    )
-            except Exception as e:
-                print(f"[napari-micromanager load] {e}")
+                    _enable_raman_mda_options()
+                    _configure_z_stage_step()
+                    if self.main_window is None:
+                        result = self.viewer.window.add_plugin_dock_widget("napari-micromanager")
+                        if isinstance(result, tuple) and len(result) >= 2:
+                            self.main_window = result[1]
+                    if self.main_window is not None:
+                        from pymmcore_widgets import ConfigurationWidget, ObjectivesWidget
+                        self._toolbar_objectives = self.main_window.findChildren(ObjectivesWidget)
+                        for toolbar in self.main_window.findChildren(ConfigurationWidget):
+                            if cfg:
+                                toolbar.cfg_LineEdit.setText(cfg)
+                        install_live_preview_channel_lock(self.main_window, self.core)
+                        self._lazy_mda_viewer = install_lazy_mda_viewer(
+                            self.main_window, self.core, self.viewer
+                        )
+                    if self.main_window is None:
+                        raise RuntimeError("Micro-Manager dock was not created")
+                    self._connection_steps.add("micromanager")
+                except Exception as e:
+                    print(f"[napari-micromanager load] {e}")
+                    retry_errors.append(f"Micro-Manager controls: {e}")
 
-            lightfield_config = self.lightfield_config.text().strip()
-            if not lightfield_config:
-                lightfield_config = DEFAULT_LIGHTFIELD_CONFIG
-            try:
-                self.collector = PrincetonSpectraCollector(lightFieldConfig=lightfield_config)
-                self.daq = self.collector.daq
-            except Exception as error:
-                self.collector = None
-                self.daq = None
-                print(f"[Raman optional] camera MDA remains available: {error}")
+            if "stage status" not in self._connection_steps:
+                self._stage_status_label.bind(self.core)
+                self._connection_steps.add("stage status")
+            if self.collector is None:
+                lightfield_config = self.lightfield_config.text().strip()
+                if not lightfield_config:
+                    lightfield_config = DEFAULT_LIGHTFIELD_CONFIG
+                try:
+                    if not lightfield_config:
+                        raise ValueError("Select a LightField experiment before connecting Raman")
+                    experiment = Path(lightfield_config)
+                    if experiment.suffix.lower() == ".lfe":
+                        if not experiment.is_file():
+                            raise FileNotFoundError(experiment)
+                        lightfield_config = experiment.stem
+                    if self._pending_collector is None:
+                        self._pending_collector = PrincetonSpectraCollector(
+                            lightFieldConfig=lightfield_config, connect=False
+                        )
+                    self._pending_collector.connect()
+                    self.collector = self._pending_collector
+                    self.daq = self.collector.daq
+                    self._pending_collector = None
+                except Exception as error:
+                    self.collector = None
+                    self.daq = None
+                    print(f"[Raman optional] camera MDA remains available: {error}")
+                    retry_errors.append(f"Princeton/LightField: {error}")
             self.default_engine = self.core.mda.engine
             self._connect_mda_completion_events()
             from .unified_mda import install_unified_mda
@@ -2643,7 +2923,7 @@ class HardwareWidget(QWidget):
             tabify_shared_mda(self)
 
             tf = self.tf_path.text().strip()
-            if tf:
+            if tf and self.transformer is None:
                 self.transformer = CoordTransformer.from_json(tf)
                 self._reset_galvo_voltage_inputs()
 
@@ -2665,12 +2945,23 @@ class HardwareWidget(QWidget):
             msg += " (Princeton/LightField ready)" if self.collector is not None else " (Raman unavailable; camera MDA ready)"
             if not cfg:
                 msg += " (no cfg loaded)"
-            if not tf:
+            if "beam centering" in self._connection_steps:
+                pass
+            elif self._saved_galvo_center is not None:
+                try:
+                    self._aim_at_saved_galvo_center()
+                    self._connection_steps.add("beam centering")
+                    msg += " (beam at saved galvo center)"
+                except Exception as e:
+                    msg += f" (beam centering failed: {e})"
+                    retry_errors.append(f"beam centering: {e}")
+            elif not tf:
                 msg += " (no transformer)"
             else:
                 center_x, center_y = DEFAULT_BEAM_CENTER_XY
                 try:
                     self._aim_beam_at_pixel(center_x, center_y)
+                    self._connection_steps.add("beam centering")
                     msg += (
                         f" (beam centered at "
                         f"{center_x:.0f}, {center_y:.0f})"
@@ -2678,17 +2969,50 @@ class HardwareWidget(QWidget):
                 except Exception as e:
                     print(f"[beam centering] {e}")
                     msg += f" (beam centering failed: {e})"
+                    retry_errors.append(f"beam centering: {e}")
             if not objective:
                 msg += " (objective index unavailable)"
             msg += vdm_msg
+            ensure_preview_layer(self.viewer, self.core)
+            install_preview_scale_bar(self.main_window or self, self.viewer, self.core)
+            from .raman_focus import RamanFocusMarker
+            if self._raman_focus is None:
+                self._raman_focus = RamanFocusMarker(self.viewer, _galvo_settings())
+            self._raman_focus.show()
+            self.center_raman_focus_btn.setEnabled(True)
+            self.save_raman_focus_btn.setEnabled(True)
+            if self._laser_source is None:
+                try:
+                    self._stop_temperature_preview()
+                    self._laser_source = LaserSource(
+                        self.core, monitor_temperature=True,
+                    )
+                except Exception as error:
+                    self._start_temperature_preview()
+                    msg += f" (laser source unavailable: {error})"
+                    retry_errors.append(f"laser source: {error}")
+                else:
+                    self.laser_source_toggle.setChecked(self._laser_source.enabled)
+                    self.laser_source_toggle.setText("On" if self._laser_source.enabled else "Off")
+                    self.laser_source_toggle.setEnabled(True)
+                    self._temperature_status_label.bind(self._laser_source.temperature_monitor)
+            if retry_errors:
+                msg += " — Retry connection for: " + "; ".join(retry_errors)
             self.status.setText(msg)
-            self.connect_btn.setEnabled(False)
+            self.connect_btn.setText("Retry connection" if retry_errors else "Connect hardware")
+            self.connect_btn.setEnabled(bool(retry_errors))
             self.disconnect_btn.setEnabled(True)
             self.reload_tf_btn.setEnabled(True)
             from .workflow_docks import refresh_control_hub
             refresh_control_hub(self)
+            self._status_refresh_timer.start()
         except Exception as e:
-            self.status.setText(f"Status: failed -- {e}")
+            message = f"Connection attempt {attempt} failed: {e}"
+            print(message)
+            self.status.setText(f"Status: {message}. Check the device and click Retry connection.")
+            self.connect_btn.setText("Retry connection")
+            self.connect_btn.setEnabled(True)
+            self.disconnect_btn.setEnabled(self.core is not None or self.collector is not None)
             from .workflow_docks import refresh_control_hub
             refresh_control_hub(self)
 
@@ -2711,10 +3035,19 @@ class HardwareWidget(QWidget):
             refresh_control_hub(self)
 
     def disconnect(self):
-        if self._acquisition_controller is not None and self.core.mda.is_running():
+        self._status_refresh_timer.stop()
+        if self._pending_collector is not None:
+            try:
+                self._pending_collector.close()
+            except Exception as error:
+                self.status.setText(f"Status: Raman disconnect failed -- {error}")
+                return
+            self._pending_collector = None
+        if self.core is not None and self._acquisition_controller is not None and self.core.mda.is_running():
             self._acquisition_controller.stop()
             self.status.setText("Status: stopping MDA; disconnect after it finishes")
             return
+        self.apply_galvo_btn.setChecked(False)
         if self.core is not None:
             status_callback = getattr(
                 self, "_on_status_property_changed", None
@@ -2724,6 +3057,7 @@ class HardwareWidget(QWidget):
                     self.core.events.propertyChanged.disconnect(status_callback)
                 except (AttributeError, TypeError, RuntimeError):
                     pass
+        if self.core is not None and not self._configuration_load_failed:
             try:
                 from cns_control.utils import stop_live_acquisitions
                 stop_live_acquisitions(self.core)
@@ -2731,6 +3065,31 @@ class HardwareWidget(QWidget):
             except Exception as error:
                 self.status.setText(f"Status: disconnect failed -- {error}")
                 return
+        if self._laser_source is not None:
+            try:
+                self._laser_source.close()
+            except Exception as error:
+                self.status.setText(f"Status: laser source disconnect failed -- {error}")
+                return
+            if self.core is None:
+                self._laser_source.core.unloadDevice("DigitalIO")
+            self._laser_source = None
+            self._temperature_status_label.unbind()
+            if not self._quitting:
+                self._start_temperature_preview()
+            self.laser_source_toggle.setEnabled(False)
+            self.laser_source_toggle.setChecked(False)
+            self.laser_source_toggle.setText("Off")
+        if self._configuration_load_failed and self.core is not None:
+            # A partially initialized camera cannot necessarily stop acquisition.
+            # Release the body and other loaded devices directly in this case.
+            try:
+                self.core.unloadAllDevices()
+            except Exception as error:
+                self.status.setText(f"Status: disconnect failed -- {error}")
+                return
+            self.core = None
+            self._configuration_load_failed = False
         if self._acquisition_controller is not None:
             self._acquisition_controller.disconnect()
             self._acquisition_controller = None
@@ -2742,6 +3101,7 @@ class HardwareWidget(QWidget):
             self._unified_mda.deleteLater()
             self._unified_mda = None
         self._cancel_scheduled_raman_mda()
+        self._stage_status_label.unbind()
         self._disconnect_mda_completion_events()
         for button in (
             self.click_center_btn,
@@ -2801,14 +3161,26 @@ class HardwareWidget(QWidget):
         self._lazy_mda_viewer = None
         self._set_objective_combo([], placeholder="(connect first)")
         self.status.setText("Status: disconnected")
+        self._configuration_loader = None
+        self._configuration_load_failed = False
+        self._connection_steps.clear()
+        self.connect_btn.setText("Connect hardware")
         self.connect_btn.setEnabled(True)
         self.disconnect_btn.setEnabled(False)
         self.reload_tf_btn.setEnabled(False)
         from .workflow_docks import refresh_control_hub
         refresh_control_hub(self)
+        self.laser_source_toggle.setEnabled(True)
 
     def _disconnect_on_shutdown(self):
-        if self.core is not None or self.collector is not None:
+        self._quitting = True
+        self._stop_temperature_preview()
+        if self._laser_source is not None:
+            try:
+                self._laser_source.set_enabled(False)
+            except Exception as error:
+                print(f"[laser source] shutdown failed: {error}")
+        if self.core is not None or self.collector is not None or self._laser_source is not None:
             self.disconnect()
 
     def eventFilter(self, watched, event):
@@ -2884,6 +3256,7 @@ class HardwareWidget(QWidget):
         # Keep acquisition separate from saving and plotting so a display
         # problem can never be mislabeled as a hardware collection failure.
         try:
+            self.apply_galvo_btn.setChecked(False)
             self.daq.galvo.stop()
             self.daq.galvo.start()
 
@@ -2972,6 +3345,7 @@ class HardwareWidget(QWidget):
                 N=N, exp=exp, max_volts=max_volts,
             )
             with _StdoutRedirector(log):
+                self.apply_galvo_btn.setChecked(False)
                 self.calibration_ds = self.calibrator.calibrate(
                     grid, thres=thres, plot=False
                 )
@@ -3076,6 +3450,7 @@ class HardwareWidget(QWidget):
         search_pts = int(self.ref_pts_input.value())
 
         self.status.setText("Status: collecting reference spectra...")
+        self.apply_galvo_btn.setChecked(False)
         self.repaint()
 
         log = LogWindow(title="Reference collection log")
@@ -3230,6 +3605,7 @@ class HardwareWidget(QWidget):
                     self.core.setExposure(ch_exp)
                     extra_imgs[ch] = self.core.snap()
 
+                self.apply_galvo_btn.setChecked(False)
                 self.daq.galvo.stop()
                 self.daq.galvo.start()
                 currentz = self.core.getPosition()
@@ -3931,29 +4307,88 @@ class HardwareWidget(QWidget):
             self.drag_stage_btn.setChecked(False)
             self.status.setText(f"Status: stage drag failed -- {e}")
 
+    def _start_temperature_preview(self):
+        from .laser_temperature import LaserTemperatureMonitor
+
+        if self._temperature_preview is not None:
+            return
+        monitor = LaserTemperatureMonitor()
+        try:
+            monitor.start()
+        except Exception as error:
+            self._temperature_status_label.setToolTip(f"AI0 unavailable: {error}")
+            return
+        self._temperature_preview = monitor
+        self._temperature_status_label.bind(monitor)
+
+    def _stop_temperature_preview(self):
+        if self._temperature_preview is not None:
+            self._temperature_preview.close()
+            self._temperature_preview = None
+            self._temperature_status_label.unbind()
+
+    def _on_temperature_alarm(self, message):
+        self.laser_source_toggle.setChecked(False)
+        self.laser_source_toggle.setText(
+            "Off (unconfirmed)" if "could not be confirmed" in message else "Off"
+        )
+        self.status.setText(f"Status: {message}")
+        if self._temperature_warning is None:
+            self._temperature_warning = QMessageBox(self)
+            self._temperature_warning.setIcon(QMessageBox.Warning)
+            self._temperature_warning.setWindowTitle("Laser temperature warning")
+            self._temperature_warning.setStandardButtons(QMessageBox.Ok)
+        self._temperature_warning.setText(message)
+        self._temperature_warning.show()
+        self._temperature_warning.raise_()
+
+    def _toggle_laser_source(self, enabled):
+        try:
+            if self._laser_source is None and self.core is None:
+                self._stop_temperature_preview()
+                try:
+                    from pymmcore_plus import CMMCorePlus
+                    from .hardware_connection import ResumableConfiguration
+
+                    core = CMMCorePlus.instance()
+                    loader = ResumableConfiguration(self.cfg_path.text().strip())
+                    loader.prepare_laser(core)
+                    try:
+                        self._laser_source = LaserSource(
+                            core, monitor_temperature=True, initially_enabled=False,
+                        )
+                    except Exception:
+                        core.unloadDevice("DigitalIO")
+                        raise
+                    self._configuration_loader = loader
+                except Exception:
+                    self._start_temperature_preview()
+                    raise
+                self._temperature_status_label.bind(self._laser_source.temperature_monitor)
+            if self.core is not None and self.core.mda.is_running():
+                raise RuntimeError("Wait for the acquisition to finish")
+            self._laser_source.set_enabled(enabled)
+        except Exception as error:
+            actual = self._laser_source.enabled if self._laser_source is not None else False
+            self.laser_source_toggle.setChecked(actual)
+            self.laser_source_toggle.setText("On" if actual else "Off")
+            self.status.setText(f"Status: laser source command failed -- {error}")
+            return
+        self.laser_source_toggle.setText("On" if enabled else "Off")
+        self.status.setText(f"Status: laser source {'on' if enabled else 'off'}")
+
     def _set_laser_shutter(self, open_):
-        """Control the shutter through the RM/imaging channel configs."""
+        """Drive shutter line 0 while retaining the filter and source outputs."""
         if self.core is None:
             self.status.setText("Status: not connected")
             return
         try:
-            if open_:
-                current = self.core.getCurrentConfig("Channel")
-                if current and current != "RM":
-                    self._shutter_return_channel = current
-                target = "RM"
-            else:
-                target = self._shutter_return_channel or "BF"
-                if target == "RM":
-                    target = "BF"
-            self.core.setConfig("Channel", target)
-            self.core.waitForConfig("Channel", target)
-            state = "open (RM)" if open_ else f"closed ({target})"
-            self.status.setText(f"Status: laser shutter {state}")
+            set_laser_shutter(self.core, open_)
+            self.status.setText(f"Status: laser shutter {'open' if open_ else 'closed'}")
         except Exception as e:
             self.status.setText(f"Status: laser shutter failed -- {e}")
 
-    def _set_nd_filter(self, open_):
+    def _set_nd_filter(self, inserted):
         """Control the autofocus ND filter through Micro-Manager DigitalIO."""
         if self.core is None:
             self.status.setText("Status: not connected")
@@ -3965,14 +4400,14 @@ class HardwareWidget(QWidget):
                 )
             current = int(self.core.getState(ND_FILTER_DEVICE))
             desired = (
-                current & ~ND_FILTER_MASK
-                if open_
-                else current | ND_FILTER_MASK
+                current | ND_FILTER_MASK
+                if inserted
+                else current & ~ND_FILTER_MASK
             )
             if desired != current:
                 self.core.setState(ND_FILTER_DEVICE, desired)
                 self.core.waitForDevice(ND_FILTER_DEVICE)
-            state = "open (removed)" if open_ else "closed (inserted)"
+            state = "inserted" if inserted else "removed"
             self.status.setText(f"Status: ND filter {state}")
         except Exception as e:
             self.status.setText(f"Status: ND filter failed -- {e}")

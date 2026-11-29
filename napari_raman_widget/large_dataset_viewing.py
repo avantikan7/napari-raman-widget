@@ -190,8 +190,14 @@ def _ome_local_position_and_shape(path: Path, *, native_grid=False):
     match = re.search(r"p(\d+)$", name, re.IGNORECASE)
     original_position = int(match.group(1)) if match else 0
     if native_grid:
-        # OME flattens native P/G into series; grid tiles can share a name.
-        original_position = int(image.attrib["ID"].rsplit(":", 1)[-1])
+        # Native P/G is flattened into numbered tile files. Standalone tiles
+        # each have Image:0; older linked files use the global series ID.
+        if pixels.find("ome:TiffData/ome:UUID", namespace) is None:
+            tile = re.fullmatch(r"images_p(\d+)\.ome\.tiff?", path.name, re.IGNORECASE)
+            if tile:
+                original_position = int(tile.group(1))
+        else:
+            original_position = int(image.attrib["ID"].rsplit(":", 1)[-1])
     sizes = tuple(int(pixels.attrib[f"Size{axis}"]) for axis in "TCZ")
     dimension_order = pixels.attrib.get("DimensionOrder", "XYZCT")
     storage_axes = tuple(

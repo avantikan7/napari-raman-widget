@@ -28,7 +28,7 @@ RAW = "fixed-cell LD labels (3D)"
 FOCUSED = "fixed-cell focused LD masks"
 AIMS = "fixed-cell LD centers"
 GRID = "fixed-cell intra-LD Raman grid"
-CELLMASK = "fixed-cell CellMask Orange"
+CELLMASK = "whole-cell segmentation input"
 CELLS = "fixed-cell whole-cell masks"
 
 # Micro-Manager config stores a calibrated 60× reference of 0.1083 µm/px.
@@ -300,13 +300,12 @@ def _update_fixed_ui_state(owner):
                  if row.get("cell_id", 0) > 0})
             if has_targets else 0
         )
+        counts = len(fixed.get("targets") or [])
         readiness.setText(
-            f"{'✓' if has_stack else '○'} Stack loaded   "
-            f"{'✓' if has_targets else '○'} Focused LDs: "
-            f"{len(_selected_targets(owner)) if has_targets else 0}\n"
-            f"{'✓' if cell_count else '○'} Cells assigned: {cell_count}   "
-            f"{'✓' if has_positions else '○'} Stage targets validated\n"
-            f"{'✓' if fixed.get('mda_prepared') else '○'} MDA prepared"
+            f"Input: {str(fixed['stack'].shape[0]) + ' Z planes' if has_stack else 'Select a GFP Z-stack'}"
+            f"    |    Focused droplets: {counts}    |    Assigned cells: {cell_count}\n"
+            f"Stage positions: {len(fixed.get('stage_positions') or [])}    |    "
+            f"Raman MDA: {'prepared' if fixed.get('mda_prepared') else 'pending'}"
         )
 
     try:
@@ -417,7 +416,7 @@ def _objective_scale(owner):
     owner._fixed["pixel_scale"] = scale
     owner.fixed_scale_status.setText(
         f"{reference:.4f} µm/px  ·  "
-        f"{'Config-calibrated reference' if is_config_reference else 'Manual override'}"
+        f"{'Estimated 40x reference' if is_config_reference else 'Manual override'}"
     )
     owner.fixed_scale_status.setToolTip(
         (
@@ -452,6 +451,15 @@ def _update_physical_summary(owner):
 
 
 def _axis_labels(owner, layer, data_ndim):
+    source = getattr(getattr(layer, "source", None), "path", None)
+    if source and str(source).lower().endswith((".tif", ".tiff")):
+        import tifffile
+        with tifffile.TiffFile(source) as tif:
+            series = tif.series[0]
+            if tuple(series.shape) == tuple(layer.data.shape):
+                axes = series.axes.lower()
+                if "y" in axes and "x" in axes:
+                    return tuple(axes.rstrip("s") if layer.rgb else axes)
     labels = tuple(str(v).lower() for v in owner.viewer.dims.axis_labels)
     spatial_ndim = data_ndim - 1 if getattr(layer, "rgb", False) else data_ndim
     if len(labels) >= spatial_ndim:
@@ -512,17 +520,21 @@ def _use_bodipy(owner):
         return
     try:
         stack, context, sequence = _extract_zyx(owner, layer)
+        if stack.shape[0] < 2:
+            raise ValueError("This selection contains one Z plane. Select the multi-plane GFP TIFF; the C slider selects channels.")
     except Exception as error:
+        owner.fixed_focus_status.setText(str(error))
         _say(owner, f"Could not use BODIPY layer: {error}")
         return
-    for name in (STACK, BEST, RAW, FOCUSED, AIMS, GRID):
+    owner._fixed.update(cell_labels=None, cellmask_image=None, nuclei_image=None)
+    for name in (STACK, BEST, RAW, FOCUSED, AIMS, GRID, CELLMASK, CELLS):
         _remove(owner, name)
     owner.viewer.add_image(
         stack, name=STACK, colormap="green", blending="additive",
         contrast_limits=[float(v) for v in np.percentile(stack, [1, 99.8])],
     )
     owner._fixed.update(
-        stack=stack, source_layer=layer, source_context=context,
+        stack=stack, raw_labels=None, focused_labels=None, source_layer=layer, source_context=context,
         source_sequence=sequence, targets=[], rejected=set(),
         stage_positions=[], mda_prepared=False,
     )
@@ -558,6 +570,23 @@ def _source_z_step(owner):
     if step is not None and np.isfinite(step) and step > 0:
         owner.fixed_z_status.setText(f"Z step from source MDA: {float(step):g} µm")
         return float(step)
+    layer = owner._fixed.get("source_layer")
+    source = getattr(getattr(layer, "source", None), "path", None)
+    if source and str(source).lower().endswith((".tif", ".tiff")):
+        import tifffile
+        from xml.etree import ElementTree
+        try:
+            with tifffile.TiffFile(source) as tif:
+                pixels = ElementTree.fromstring(tif.ome_metadata or "<OME/>").find(".//{*}Pixels")
+            if pixels is not None:
+                unit = pixels.get("PhysicalSizeZUnit", "\u00b5m")
+                factor = {"nm": .001, "mm": 1000, "um": 1, "\u00b5m": 1}.get(unit)
+                value = float(pixels.get("PhysicalSizeZ", 0)) * (factor or 0)
+                if value > 0 and np.isfinite(value):
+                    owner.fixed_z_status.setText(f"Z spacing from saved TIFF: {value:g} um")
+                    return value
+        except (OSError, ValueError, ElementTree.ParseError):
+            pass
     fallback = float(owner.fixed_z_step_input.value())
     owner.fixed_z_status.setText(
         f"Z step fallback: {fallback:g} µm (source metadata unavailable)"
@@ -649,41 +678,67 @@ def _segment_droplets(owner):
     owner._fixed_worker = worker
 
 
-def _use_cellmask(owner):
+def _clear_cell_results(owner):
+    owner._fixed["cell_labels"] = None
+    _remove(owner, CELLS)
+    for target in owner._fixed.get("targets", []):
+        target.update(cell_id=0, selected=not owner.fixed_require_cell_check.isChecked())
+    _assign_cells(owner)
+
+
+def _reset_boundary(owner, mode):
+    owner._fixed.update(cellmask_image=None, nuclei_image=None)
+    owner.dapi_seed_btn.setVisible(mode == "Brightfield + DAPI seeds")
+    _remove(owner, CELLMASK)
+    _clear_cell_results(owner)
+
+
+def _use_cellmask(owner, nuclei=False):
     from napari.layers import Image
     layer = owner.viewer.layers.selection.active
     if not isinstance(layer, Image) or layer.name in {STACK, BEST, CELLMASK}:
-        _say(owner, "Select the acquired CellMask Orange layer first")
+        _say(owner, "Select the acquired image layer first")
         return
     try:
         stack, _context, _sequence = _extract_zyx(owner, layer)
     except Exception as error:
-        _say(owner, f"Could not use CellMask Orange: {error}")
+        _say(owner, f"Could not use selected image: {error}")
         return
     bodipy = owner._fixed.get("stack")
     if bodipy is not None and stack.shape[-2:] != bodipy.shape[-2:]:
         _say(owner, "CellMask and BODIPY image dimensions do not match")
         return
-    projection = np.max(stack, axis=0)
+    mode = owner.boundary_mode.currentText()
+    _clear_cell_results(owner)
+    if nuclei:
+        owner._fixed["nuclei_image"] = np.max(stack, axis=0)
+        _say(owner, "DAPI seeds loaded. Verify that BF, GFP and DAPI show the same field.")
+        return
+    projection = stack[len(stack)//2] if mode.startswith("Brightfield") else np.max(stack, axis=0)
     _remove(owner, CELLMASK)
     owner.viewer.add_image(
         projection, name=CELLMASK, colormap="orange", blending="additive",
         contrast_limits=[float(v) for v in np.percentile(projection, [1, 99.8])],
     )
     owner._fixed["cellmask_image"] = projection
-    _say(owner, f"Loaded CellMask Orange projection: {projection.shape}")
+    _say(owner, f"Loaded {mode} boundary image: {projection.shape}")
 
 
 def _segment_cells(owner):
     from napari.qt.threading import thread_worker
     image = owner._fixed.get("cellmask_image")
     if image is None:
-        _say(owner, "Load the CellMask Orange layer first")
+        _say(owner, "Load a matching boundary image first")
         return
     try:
         model_name = owner._selected_cellpose_model(owner.fixed_cell_model_combo)
     except Exception as error:
         _say(owner, str(error))
+        return
+    mode = owner.boundary_mode.currentText()
+    nuclei = owner._fixed.get("nuclei_image")
+    if mode == "Brightfield + DAPI seeds" and (nuclei is None or nuclei.shape != image.shape):
+        _say(owner, "Load a matching DAPI image for this brightfield field")
         return
     scale = _objective_scale(owner)
     diameter_px = float(owner.fixed_cell_diam_input.value()) / scale.mean_um
@@ -695,7 +750,7 @@ def _segment_cells(owner):
             eval_cellpose_model, new_cellpose_model,
         )
         model = new_cellpose_model(model_name)
-        return np.asarray(
+        labels = np.asarray(
             eval_cellpose_model(
                 model,
                 image,
@@ -710,7 +765,29 @@ def _segment_cells(owner):
             dtype=np.uint32,
         )
 
+        if mode == "Brightfield + DAPI seeds":
+            from skimage.segmentation import watershed, relabel_sequential
+            from skimage.filters import sobel
+            markers = np.asarray(eval_cellpose_model(model, nuclei, normalize=True,
+                                    do_3D=False, channel_axis=None, min_size=25))
+            result = np.zeros_like(labels)
+            next_id = 1
+            edges = sobel(image)
+            for obj in np.unique(labels[labels > 0]):
+                region = labels == obj
+                seeds = np.where(region, markers, 0)
+                if seeds.max():
+                    split = watershed(edges, seeds, mask=region)
+                    ids = relabel_sequential(split)[0]
+                    result[region] = np.where(ids[region], ids[region] + next_id - 1, 0)
+                    next_id += int(ids.max())
+            labels = result
+        return labels
+
     def finished(labels):
+        if owner._fixed.get("cellmask_image") is not image or owner.boundary_mode.currentText() != mode or owner._fixed.get("nuclei_image") is not nuclei:
+            _update_fixed_ui_state(owner)
+            return
         owner._fixed["cell_labels"] = labels
         _remove(owner, CELLS)
         owner.viewer.add_labels(labels, name=CELLS, opacity=0.35)
@@ -742,6 +819,56 @@ def _assign_cells(owner):
     owner._fixed["stage_positions"] = []
     owner._fixed["mda_prepared"] = False
     _refresh_targets(owner)
+
+
+def _export_review(owner):
+    import csv
+    import json
+    import tempfile
+    import tifffile
+    from pathlib import Path
+    from qtpy.QtWidgets import QFileDialog
+    state = owner._fixed
+    if state.get("raw_labels") is None:
+        _say(owner, "Run focused LD segmentation before saving a review")
+        return
+    parent = QFileDialog.getExistingDirectory(owner, "Save review in a new subfolder")
+    if not parent:
+        return
+    path = Path(tempfile.mkdtemp(prefix="LD_review_", dir=parent))
+    cells = state.get("cell_labels")
+    targets = state.get("targets", [])
+    try:
+        for key, axes in (("raw_labels", "ZYX"), ("focused_labels", "ZYX"), ("cell_labels", "YX")):
+            labels = state.get(key)
+            if labels is not None:
+                tifffile.imwrite(path / (key + ".tif"), labels, metadata={"axes": axes})
+        counts = defaultdict(int)
+        with (path / "droplets.csv").open("w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["ld_id", "z_index", "y_px", "x_px", "candidate_cell_id", "selected", "rejected"])
+            for t in targets:
+                cell = t.get("cell_id", 0)
+                counts[cell] += 1
+                writer.writerow([t["id"], t["z"], *t["aim"], cell, t.get("selected"), t["id"] in state["rejected"]])
+        if cells is not None:
+            with (path / "per_cell.csv").open("w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["candidate_cell_id", "all_focused_ld_count"])
+                for cell in np.unique(cells):
+                    if cell:
+                        writer.writerow([cell, counts[cell]])
+        (path / "review.json").write_text(json.dumps({
+            "boundary_source": owner.boundary_mode.currentText(),
+            "raw_labels": int(len(np.unique(state["raw_labels"][state["raw_labels"] > 0]))),
+            "focused_candidates": len(targets), "unassigned": counts[0],
+            "source_layer": getattr(state.get("source_layer"), "name", None),
+            "cellpose_kwargs": state.get("cellpose_kwargs"),
+        }, indent=2, default=str), encoding="utf8")
+    except Exception as error:
+        _say(owner, f"Incomplete export in {path}: {error}")
+        return
+    _say(owner, f"Saved review to {path}")
 
 
 def _selected_targets(owner):
@@ -926,8 +1053,8 @@ def build_fixed_cell_controls(owner):
     layout = QVBoxLayout(box)
 
     intro = QLabel(
-        "Validation workflow for fixed adipocytes: acquire through Jeff's shared "
-        "MDA, segment focused LDs, review them per cell, then prepare stage targets."
+        "Select a GFP Z-stack, review the droplet masks, and prepare "
+        "reviewed coordinates for Raman acquisition."
     )
     intro.setWordWrap(True)
     intro.setToolTip(
@@ -938,7 +1065,7 @@ def build_fixed_cell_controls(owner):
     layout.addWidget(intro)
 
     mode_row = QHBoxLayout()
-    mode_row.addWidget(QLabel("Interface:"))
+    mode_row.addWidget(QLabel("Analysis controls"))
     owner.fixed_interface_mode = QComboBox()
     owner.fixed_interface_mode.addItems(["Basic", "Expert"])
     owner.fixed_interface_mode.setToolTip(
@@ -952,7 +1079,7 @@ def build_fixed_cell_controls(owner):
     owner.fixed_readiness.setWordWrap(True)
     owner.fixed_readiness.setStyleSheet(
         "QLabel { border: 1px solid palette(mid); padding: 6px; "
-        "font-family: monospace; }"
+        "border-radius: 5px; }"
     )
     owner.fixed_readiness.setToolTip(
         "Read-only readiness summary. Checkmarks indicate completed software "
@@ -1038,7 +1165,7 @@ def build_fixed_cell_controls(owner):
     scale_form.addRow(owner.fixed_scale_btn)
 
     owner.fixed_scale_status = QLabel(
-        "0.3250 µm/px  ·  Config-calibrated reference"
+        "0.3250 µm/px  ·  Estimated 40x reference"
     )
     owner.fixed_scale_status.setWordWrap(True)
     scale_form.addRow(owner.fixed_scale_status)
@@ -1089,6 +1216,21 @@ def build_fixed_cell_controls(owner):
     )
     ld_layout.addWidget(owner.fixed_use_bodipy_btn)
 
+    open_stack = QPushButton("Open saved GFP Z-stack...")
+    def open_gfp_stack():
+        from qtpy.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getOpenFileName(owner, "Open GFP Z-stack", "", "TIFF images (*.tif *.tiff)")
+        if path:
+            try:
+                layers = owner.viewer.open(path)
+                if len(layers) == 1:
+                    owner.viewer.layers.selection.active = layers[0]
+                    _use_bodipy(owner)
+            except Exception as error:
+                owner.fixed_focus_status.setText(f"Could not open stack: {error}")
+    open_stack.clicked.connect(open_gfp_stack)
+    ld_layout.addWidget(open_stack)
+
     owner.fixed_focus_btn = QPushButton("Preview Z focus")
     owner.fixed_focus_btn.setToolTip(
         "Compute a global Tenengrad focus preview. Final targeting still "
@@ -1099,7 +1241,7 @@ def build_fixed_cell_controls(owner):
     )
     ld_layout.addWidget(owner.fixed_focus_btn)
 
-    owner.fixed_focus_status = QLabel("No BODIPY Z-stack loaded.")
+    owner.fixed_focus_status = QLabel("Select the GFP image in Layers, then click Use selected acquired layer as BODIPY Z-stack.")
     owner.fixed_focus_status.setWordWrap(True)
     ld_layout.addWidget(owner.fixed_focus_status)
 
@@ -1256,19 +1398,19 @@ def build_fixed_cell_controls(owner):
     review_step = QGroupBox("3 — Review")
     review_step_layout = QVBoxLayout(review_step)
 
-    cell_group = QGroupBox("CellMask Orange and LDs per cell")
+    cell_group = QGroupBox("Whole-cell boundaries and LDs per cell")
     cell_layout = QVBoxLayout(cell_group)
-    owner.fixed_use_cellmask_btn = QPushButton(
-        "Use selected acquired layer as CellMask Orange"
-    )
-    owner.fixed_use_cellmask_btn.setToolTip(
-        "Select the matching CellMask Orange layer. A maximum projection is "
-        "segmented as the parent-cell mask."
-    )
-    owner.fixed_use_cellmask_btn.clicked.connect(
-        lambda _checked=False: _use_cellmask(owner)
-    )
+    owner.boundary_mode = QComboBox()
+    owner.boundary_mode.addItems(["CellMask Orange", "Brightfield", "Brightfield + DAPI seeds"])
+    cell_layout.addWidget(owner.boundary_mode)
+    owner.fixed_use_cellmask_btn = QPushButton("Use selected cell-boundary image")
+    owner.fixed_use_cellmask_btn.clicked.connect(lambda: _use_cellmask(owner))
     cell_layout.addWidget(owner.fixed_use_cellmask_btn)
+    owner.dapi_seed_btn = QPushButton("Use selected DAPI layer as nuclear seeds")
+    owner.dapi_seed_btn.clicked.connect(lambda: _use_cellmask(owner, nuclei=True))
+    cell_layout.addWidget(owner.dapi_seed_btn)
+    owner.dapi_seed_btn.hide()
+    owner.boundary_mode.currentTextChanged.connect(lambda mode: _reset_boundary(owner, mode))
 
     cell_form = QFormLayout()
     owner.fixed_cell_model_combo = QComboBox()
@@ -1305,7 +1447,7 @@ def build_fixed_cell_controls(owner):
     cell_form.addRow("Whole-cell flow threshold", owner.fixed_cell_flow_input)
 
     owner.fixed_require_cell_check = QCheckBox(
-        "Require every LD target to belong to a CellMask cell"
+        "Require every LD target to belong to a segmented cell"
     )
     owner.fixed_require_cell_check.setChecked(True)
     owner.fixed_require_cell_check.toggled.connect(
@@ -1331,7 +1473,7 @@ def build_fixed_cell_controls(owner):
         "Segment cells and assign focused LDs"
     )
     owner.fixed_segment_cells_btn.setToolTip(
-        "Segment CellMask Orange, assign each LD center a parent cell_id, and "
+        "Segment the selected boundary image, assign each LD center a parent cell_id, and "
         "apply the per-cell target limit."
     )
     owner.fixed_segment_cells_btn.clicked.connect(
@@ -1385,6 +1527,10 @@ def build_fixed_cell_controls(owner):
     review_buttons.addWidget(owner.fixed_reset_btn)
     targets_layout.addLayout(review_buttons)
     review_step_layout.addWidget(targets_group)
+    export = QPushButton("Save review masks and per-cell counts")
+    export.clicked.connect(lambda: _export_review(owner))
+    review_step_layout.addWidget(export)
+
     layout.addWidget(review_step)
 
     # ---------------- 4. TARGET ----------------

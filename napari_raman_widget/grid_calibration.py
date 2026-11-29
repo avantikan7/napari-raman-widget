@@ -3,7 +3,10 @@ from contextlib import suppress
 from types import MethodType
 
 import numpy as np
-from qtpy.QtWidgets import QCheckBox, QLabel
+from qtpy.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout,
+    QLabel, QVBoxLayout, QWidget,
+)
 
 
 CELLVIS_96_PLATE = "Cellvis 96-well (6.0 mm)"
@@ -23,11 +26,14 @@ def vandermonde_fov(model, width, height):
             or coefficients.shape != ((degree + 1) * (degree + 2) // 2, 2)
             or not np.isfinite(coefficients).all()):
         raise ValueError("Invalid pixel-to-stage Vandermonde calibration")
-    scales = np.linalg.norm(coefficients[[2, 1]], axis=1)
+    x_axis, y_axis = coefficients[[2, 1]]
+    scales = np.array([np.hypot(*x_axis), np.hypot(*y_axis)])
     fov = scales * np.asarray([width, height], dtype=float)
     if not np.isfinite(fov).all() or np.any(fov <= 0):
         raise ValueError("Calibration must have positive finite X and Y scales")
-    if abs(np.linalg.det(coefficients[[2, 1]])) <= np.prod(scales) * 1e-6:
+    # A 2-D cross product needs no LAPACK/OpenMP initialization in the GUI.
+    determinant = x_axis[0] * y_axis[1] - x_axis[1] * y_axis[0]
+    if abs(determinant) <= np.prod(scales) * 1e-6:
         raise ValueError("Calibration's X and Y directions are degenerate")
     return tuple(float(value) for value in fov)
 
@@ -138,7 +144,8 @@ def extend_wellplate_calibration(table, owner):
             refreshing = False
 
     def value(_self, *args, **kwargs):
-        refresh()
+        if table._plate_plan is not None:
+            refresh()
         if table._plate_plan is not None and None in field_size():
             raise ValueError(status.text())
         result = native_value(*args, **kwargs)
@@ -186,7 +193,7 @@ def extend_wellplate_calibration(table, owner):
         connect(path_control.textChanged, refresh)
 
     def property_changed(device, prop, *_):
-        if device == "Objective" or (device == owner.core.getCameraDevice() and prop == "Binning"):
+        if device == "Objective" or (prop == "Binning" and device == owner.core.getCameraDevice()):
             refresh()
 
     connect(owner.core.events.propertyChanged, property_changed)
@@ -204,17 +211,99 @@ def extend_wellplate_calibration(table, owner):
 
 def extend_grid_calibration(widget, owner):
     """Override grid FOV on every read, including preview, save, and Run."""
+    from raman_mda_engine.grid_centering import install_grid_centering
+
+    install_grid_centering()
     native_value = widget.value
     use_model = QCheckBox("Use Vandermonde calibration for grid", widget)
-    use_model.setChecked(True)
+    use_model.setChecked(False)
     use_model.setToolTip(
         "Uses the current objective's pixel-to-stage model at the calibrated center. "
         "Camera binning must match the binning used for that calibration."
     )
+    pixel_row = QWidget(widget)
+    pixel_layout = QHBoxLayout(pixel_row)
+    pixel_layout.setContentsMargins(0, 0, 0, 0)
+    pixel_input = QDoubleSpinBox(pixel_row)
+    pixel_input.setObjectName("grid_pixel_size_um")
+    pixel_input.setDecimals(6)
+    pixel_input.setRange(0, 10000)
+    pixel_input.setSingleStep(0.01)
+    pixel_input.setSpecialValueText("Auto (Micro-Manager)")
+    pixel_input.setToolTip(
+        "Pixel size in µm per camera pixel, at the current binning. "
+        "Sets the FOV dimensions used for grid spacing and overlap. "
+        "Zero uses the Micro-Manager pixel size."
+    )
+    pixel_label = QLabel("Pixel size [µm]", pixel_row)
+    pixel_label.setBuddy(pixel_input)
+    pixel_layout.addWidget(pixel_label)
+    pixel_layout.addWidget(pixel_input)
+    widget.grid_pixel_size_um = pixel_input
     status = QLabel(widget)
     status.setWordWrap(True)
-    widget.widget().layout().addWidget(use_model)
-    widget.widget().layout().addWidget(status)
+    # Keep the native form row indices intact (setMode uses them).
+    form = widget._bottom_stuff.layout()
+    row, _ = form.getWidgetPosition(widget.overlap)
+    form.takeRow(row).labelItem.widget().deleteLater()
+    overlap_label = QWidget(widget)
+    label_layout = QHBoxLayout(overlap_label)
+    label_layout.setContentsMargins(0, 0, 0, 0)
+    label_layout.addWidget(QLabel("Overlap", overlap_label))
+    units = QComboBox(overlap_label)
+    units.setObjectName("grid_overlap_units")
+    units.addItems(["%", "[µm]"])
+    units.setToolTip("Overlap as a percentage of each field dimension or a distance in µm.")
+    label_layout.addWidget(units)
+    widget.grid_overlap_units = units
+    overlap_section = QWidget(widget)
+    section_layout = QVBoxLayout(overlap_section)
+    section_layout.setContentsMargins(0, 0, 0, 0)
+    for control in (widget.overlap, use_model, pixel_row, status):
+        section_layout.addWidget(control)
+    form.insertRow(row, overlap_label, overlap_section)
+    native_bottom_value = widget._bottom_stuff.value
+    native_set_value = widget.setValue
+    loaded_overlap = None
+
+    def bottom_value(_self):
+        result = native_bottom_value()
+        if units.currentIndex() == 1:
+            result["overlap"] = tuple(
+                100 * widget.overlap.value() / size
+                for size in (widget._fov_width, widget._fov_height)
+            )
+        elif loaded_overlap is not None:
+            result["overlap"] = loaded_overlap
+        return result
+
+    def set_value(_self, plan):
+        nonlocal loaded_overlap
+        from superqt.utils import signals_blocked
+        # Serialized useq plans always express overlap in percent.
+        with signals_blocked(widget), signals_blocked(units):
+            units.setCurrentIndex(0)
+            widget.overlap.setSuffix(" %")
+            native_set_value(plan)
+            loaded_overlap = plan.overlap
+        widget._on_change()
+
+    def overlap_changed(*_):
+        nonlocal loaded_overlap
+        loaded_overlap = None
+
+    def units_changed(*_):
+        overlap_changed()
+        widget.overlap.setSuffix(" %" if units.currentIndex() == 0 else " µm")
+        widget._on_change()
+
+    widget._bottom_stuff.value = MethodType(bottom_value, widget._bottom_stuff)
+    widget.setValue = MethodType(set_value, widget)
+    # Clear a loaded asymmetric overlap before the native change callback reads it.
+    widget.overlap.valueChanged.disconnect(widget._bottom_stuff.valueChanged)
+    widget.overlap.valueChanged.connect(overlap_changed)
+    widget.overlap.valueChanged.connect(widget._bottom_stuff.valueChanged)
+    units.currentIndexChanged.connect(units_changed)
     refreshing = False
 
     def value(_self):
@@ -224,9 +313,12 @@ def extend_grid_calibration(widget, owner):
         refreshing = True
         try:
             width, height = owner.core.getImageWidth(), owner.core.getImageHeight()
-            pixel_size = owner.core.getPixelSizeUm()
+            pixel_size = pixel_input.value() or owner.core.getPixelSizeUm()
+            source = "manual" if pixel_input.value() else "Micro-Manager"
             fov = (width * pixel_size or None, height * pixel_size or None)
-            message = "Grid FOV uses Micro-Manager pixel size."
+            message = (f"Grid FOV: {fov[0]:g} × {fov[1]:g} µm — {source} "
+                       f"pixel size {pixel_size:g} µm/px ({width} × {height} px)."
+                       if all(fov) else "Set a positive pixel size for grid tiling.")
             if use_model.isChecked():
                 ensure = getattr(owner, "_ensure_current_vandermonde", None)
                 objective = ensure() if ensure else None
@@ -237,18 +329,25 @@ def extend_grid_calibration(widget, owner):
                         message = (f"Grid FOV: {fov[0]:g} × {fov[1]:g} µm — "
                                    f"Vandermonde, objective {objective} (center scale).")
                     except ValueError as error:
-                        message = f"{error}. Grid FOV uses Micro-Manager pixel size."
+                        message = f"{error}. Grid FOV uses {source} pixel size."
                 else:
-                    message = "No current-objective Vandermonde calibration; grid uses Micro-Manager pixel size."
+                    message = f"No current-objective Vandermonde calibration; grid uses {source} pixel size."
             status.setText(message)
             # Avoid emitting recursive valueChanged signals while reading a plan.
             widget._fov_width, widget._fov_height = fov
+            if units.currentIndex() == 1 and not all(fov):
+                status.setText("Set a positive pixel size to use overlap in µm.")
+                return None
+            if widget.mode().value == "bounds":
+                status.setText(message + " Bounds mark field centers; includes the full camera views at the marked edges.")
             return native_value()
         finally:
             refreshing = False
 
     widget.value = MethodType(value, widget)
+    use_model.toggled.connect(lambda checked: pixel_row.setEnabled(not checked))
     use_model.toggled.connect(lambda *_: widget._on_change())
+    pixel_input.valueChanged.connect(lambda *_: widget._on_change())
     connections = []
 
     def connect(signal, callback):
@@ -260,7 +359,7 @@ def extend_grid_calibration(widget, owner):
         connect(path_control.textChanged, lambda *_: widget._on_change())
 
     def property_changed(device, prop, *_):
-        if device == "Objective" or (device == owner.core.getCameraDevice() and prop == "Binning"):
+        if device == "Objective" or (prop == "Binning" and device == owner.core.getCameraDevice()):
             widget._on_change()
 
     connect(owner.core.events.propertyChanged, property_changed)

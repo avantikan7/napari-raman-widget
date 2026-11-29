@@ -105,6 +105,7 @@ def estimate_mda_time(
     raman_channel="RM",
     point_repeats=1,
     batch=False,
+    max_events=None,
 ):
     """Estimate from remembered live timing, falling back to fixed overhead.
 
@@ -135,6 +136,7 @@ def estimate_mda_time(
     )
     virtual_count = 1
     dense = isinstance(preview_sequence, MDASequence) and "raman_grid" in preview_sequence.metadata
+    tile_count = 1
     if dense:
         from copy import deepcopy
         from raman_mda_engine.grid_plan import grid_count, iter_grid_events
@@ -146,8 +148,24 @@ def estimate_mda_time(
         preview_sequence = preview_sequence.replace(metadata=metadata)
         events = iter_grid_events(preview_sequence)
     else:
+        # A native camera grid repeats the same channels/Z at each tile. Reduce
+        # it before iteration so editing a large grid does not block Qt. Time
+        # must surround the grid to preserve scheduled-start semantics; nested
+        # position plans and custom sources retain the full event path.
+        axes = getattr(preview_sequence, "axis_order", ())
+        if (isinstance(preview_sequence, MDASequence)
+                and preview_sequence.grid_plan is not None and "g" in axes
+                and ("t" not in axes or axes.index("t") < axes.index("g"))
+                and not aiming_sources
+                and not any(p.sequence for p in preview_sequence.stage_positions)
+                and not any(c.config == raman_channel for c in preview_sequence.channels)):
+            tile_count = preview_sequence.grid_plan.num_positions()
+            preview_sequence = preview_sequence.replace(grid_plan=None)
         events = preview_sequence.iter_events()
-    for event in events:
+    for event_number, event in enumerate(events):
+        if max_events is not None and event_number >= max_events:
+            raise ValueError("Live timing preview omitted for this large sequence; "
+                             "the full estimate is calculated when Run MDA is pressed.")
         from useq import AcquireImage
         if not isinstance(getattr(event, "action", None), (AcquireImage, type(None))):
             continue
@@ -166,6 +184,9 @@ def estimate_mda_time(
                     for source in aiming_sources
                     if _is_cell_source(source)
                 ) * point_repeats
+                from raman_mda_engine.galvo_grid import is_galvo_grid
+                if is_galvo_grid(preview_sequence):
+                    point_count = point_repeats
                 policy = getattr(preview_sequence, "metadata", {}).get("raman_positions", {}).get(str(event.index.get("p", 0)), {})
                 event_batch = policy.get("mode") == "integrated_batch" if policy else batch
                 if event_batch and point_count:
@@ -184,7 +205,7 @@ def estimate_mda_time(
                 )
         elif (dense and bool(image_p)) or event.index.get("p", 0) in image_p:
             exposure_ms = getattr(event, "exposure", None) or 0.0
-            frame_count = len(image_p) if dense else 1
+            frame_count = len(image_p) if dense else tile_count
             imaging_frames += frame_count
             overhead = overheads["imaging"]
             if overhead is not None and frame_count:
