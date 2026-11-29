@@ -11,9 +11,10 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 import math
+from time import monotonic
 
 import numpy as np
-from qtpy.QtCore import Qt
+from qtpy.QtCore import QObject, QTimer, Qt, Signal
 from qtpy.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
     QHBoxLayout, QLabel, QPushButton, QSpinBox, QTableWidget,
@@ -166,6 +167,7 @@ def focused_droplet_targets(
     reject_edge_focus,
     grid_spacing_um,
     grid_margin_um,
+    progress=None,
 ):
     """Reduce 3D/stitched labels to one best-focus Raman target per LD."""
     stack = np.asarray(stack, np.float32)
@@ -178,9 +180,11 @@ def focused_droplet_targets(
     focused = np.zeros(labels.shape, np.uint32)
     targets = []
     next_label = 1
-    for source_label in np.unique(labels):
-        if source_label == 0:
-            continue
+    ids = np.unique(labels)
+    ids = ids[ids != 0]
+    for done, source_label in enumerate(ids):
+        if progress is not None:
+            progress(done, len(ids))
         z_indices = np.flatnonzero(np.any(labels == source_label, axis=(1, 2)))
         z_span = int(len(z_indices))
         if z_span < int(min_z_span):
@@ -284,7 +288,7 @@ def _update_fixed_ui_state(owner):
 
     for name, enabled in (
         ("fixed_focus_btn", has_stack),
-        ("fixed_segment_btn", has_stack),
+        ("fixed_segment_btn", has_stack and not getattr(owner, "_ld_busy", False)),
         ("fixed_segment_cells_btn", has_cellmask),
         ("fixed_validate_btn", has_targets),
         ("fixed_prepare_btn", has_positions),
@@ -594,7 +598,14 @@ def _source_z_step(owner):
     return fallback
 
 
+class _LDProgress(QObject):
+    phase = Signal(str)
+    scored = Signal(int, int)
+
+
 def _segment_droplets(owner):
+    if getattr(owner, "_ld_busy", False):
+        return
     from napari.qt.threading import thread_worker
     stack = owner._fixed.get("stack")
     if stack is None:
@@ -626,6 +637,48 @@ def _segment_droplets(owner):
         grid_spacing_um=float(owner.fixed_grid_spacing_input.value()),
         grid_margin_um=float(owner.fixed_grid_margin_input.value()),
     )
+    owner._ld_busy = True
+    started = monotonic()
+    key = (stack.shape, str(model_name), tuple(sorted(kwargs.items())))
+    signals = _LDProgress(owner.fixed_segment_btn)
+    timer = QTimer(signals)
+    state = {"phase": "Loading model", "since": started, "done": 0, "total": 0}
+    def render():
+        now = monotonic()
+        elapsed = now - started
+        status = state["phase"]
+        eta = None
+        if state["total"]:
+            done, total = state["done"], state["total"]
+            status = f"Scoring focus: {done}/{total} droplets"
+            if done:
+                eta = (now - state["since"]) * (total - done) / done
+        elif status.startswith("Cellpose"):
+            previous = getattr(owner, "_ld_eval_times", {}).get(key)
+            if previous:
+                eta = max(0, previous - (now - state["since"]))
+        suffix = f" | phase ETA ~{eta:.0f} s" if eta is not None and eta > 0 else ""
+        owner.fixed_run_progress.setText(f"{status} | elapsed {elapsed:.0f} s{suffix}")
+    def phase(name):
+        if state["phase"].startswith("Cellpose"):
+            times = getattr(owner, "_ld_eval_times", {})
+            times[key] = monotonic() - state["since"]
+            owner._ld_eval_times = times
+        state.update(phase=name, since=monotonic())
+        render()
+    def scored(done, total):
+        state.update(done=done, total=total)
+    def stop(message):
+        timer.stop()
+        owner._ld_busy = False
+        owner.fixed_run_progress.setText(f"{message} | elapsed {monotonic()-started:.0f} s")
+        signals.deleteLater()
+        _update_fixed_ui_state(owner)
+    signals.phase.connect(phase, Qt.QueuedConnection)
+    signals.scored.connect(scored, Qt.QueuedConnection)
+    timer.timeout.connect(render)
+    timer.start(1000)
+    render()
     owner.fixed_segment_btn.setEnabled(False)
     _say(owner, f"Loading Cellpose model {model_name}…")
 
@@ -635,6 +688,8 @@ def _segment_droplets(owner):
             eval_cellpose_model, new_cellpose_model,
         )
         model = new_cellpose_model(model_name)
+        phase_name = "Cellpose inference + stitching" if kwargs["stitch_threshold"] else "Cellpose inference"
+        signals.phase.emit(f"{phase_name} ({stack.shape[0]} planes)")
         masks = np.asarray(eval_cellpose_model(model, stack, **kwargs))
         if masks.ndim == 2:
             volume = np.zeros(stack.shape, np.uint32)
@@ -642,12 +697,16 @@ def _segment_droplets(owner):
             masks = volume
         if masks.shape != stack.shape:
             raise ValueError(f"Cellpose returned {masks.shape}; expected {stack.shape}")
+        signals.phase.emit('Scoring focus')
         focused, targets = focused_droplet_targets(
-            stack, masks, **target_params
+            stack, masks, progress=signals.scored.emit, **target_params
         )
         return masks.astype(np.uint32), focused, targets, kwargs
 
     def finished(result):
+        if owner._fixed.get('stack') is not stack:
+            stop('Input stack changed; result discarded')
+            return
         masks, focused, targets, used_kwargs = result
         owner._fixed.update(
             raw_labels=masks, focused_labels=focused, targets=targets,
@@ -663,12 +722,12 @@ def _segment_droplets(owner):
             name=AIMS, ndim=3, size=9, face_color="red",
         )
         _assign_cells(owner)
-        owner.fixed_segment_btn.setEnabled(True)
+        stop("Segmentation complete")
         _say(owner, f"Focused LD segmentation: {len(targets)} target(s) from "
                     f"{len(np.unique(masks)) - 1} Cellpose object(s).")
 
     def failed(error):
-        owner.fixed_segment_btn.setEnabled(True)
+        stop("Segmentation failed")
         _say(owner, f"Focused LD segmentation failed: {error}")
 
     worker = work()
@@ -1391,6 +1450,8 @@ def build_fixed_cell_controls(owner):
         lambda _checked=False: _segment_droplets(owner)
     )
     ld_layout.addWidget(owner.fixed_segment_btn)
+    owner.fixed_run_progress = QLabel()
+    ld_layout.addWidget(owner.fixed_run_progress)
     segment_layout.addWidget(ld_group)
     layout.addWidget(segment_step)
 
