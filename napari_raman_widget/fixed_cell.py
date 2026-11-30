@@ -17,7 +17,7 @@ import numpy as np
 from qtpy.QtCore import QObject, QTimer, Qt, Signal
 from qtpy.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QPushButton, QSpinBox, QTableWidget,
+    QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QTableWidget,
     QTableWidgetItem, QVBoxLayout,
 )
 
@@ -637,9 +637,15 @@ def _segment_droplets(owner):
         grid_spacing_um=float(owner.fixed_grid_spacing_input.value()),
         grid_margin_um=float(owner.fixed_grid_margin_input.value()),
     )
+    remote = owner.fixed_backend.currentIndex() == 1
+    port = owner.fixed_rcc_port.value()
+    token = owner.fixed_rcc_token.text().strip()
+    if remote and not token:
+        _say(owner, "Enter the RCC worker session token first.")
+        return
     owner._ld_busy = True
     started = monotonic()
-    key = (stack.shape, str(model_name), tuple(sorted(kwargs.items())))
+    key = (remote, stack.shape, str(model_name), tuple(sorted(kwargs.items())))
     signals = _LDProgress(owner.fixed_segment_btn)
     timer = QTimer(signals)
     state = {"phase": "Loading model", "since": started, "done": 0, "total": 0}
@@ -687,10 +693,14 @@ def _segment_droplets(owner):
         from raman_mda_engine.aiming._cellpose import (
             eval_cellpose_model, new_cellpose_model,
         )
-        model = new_cellpose_model(model_name)
-        phase_name = "Cellpose inference + stitching" if kwargs["stitch_threshold"] else "Cellpose inference"
-        signals.phase.emit(f"{phase_name} ({stack.shape[0]} planes)")
-        masks = np.asarray(eval_cellpose_model(model, stack, **kwargs))
+        if remote:
+            from .rcc_cellpose import remote_masks
+            masks = remote_masks(stack, model_name, kwargs, port, token, signals.phase.emit)
+        else:
+            model = new_cellpose_model(model_name, gpu=False)
+            phase_name = "Cellpose inference + stitching" if kwargs["stitch_threshold"] else "Cellpose inference"
+            signals.phase.emit(f"{phase_name} ({stack.shape[0]} planes)")
+            masks = np.asarray(eval_cellpose_model(model, stack, **kwargs))
         if masks.ndim == 2:
             volume = np.zeros(stack.shape, np.uint32)
             volume[int(owner._fixed.get("global_best_z", 0))] = masks
@@ -1439,6 +1449,24 @@ def build_fixed_cell_controls(owner):
     advanced_form.addRow("Intra-LD edge margin", owner.fixed_grid_margin_input)
     ld_layout.addWidget(owner.fixed_advanced_box)
 
+    owner.fixed_backend = QComboBox()
+    owner.fixed_backend.addItems(["Microscope PC (CPU)", "RCC GPU"])
+    backend_form = QFormLayout()
+    backend_form.addRow("Run Cellpose on", owner.fixed_backend)
+    ld_layout.addLayout(backend_form)
+    remote_box = QGroupBox("RCC worker connection")
+    remote_form = QFormLayout(remote_box)
+    owner.fixed_rcc_port = QSpinBox()
+    owner.fixed_rcc_port.setRange(1, 65535)
+    owner.fixed_rcc_port.setValue(48731)
+    owner.fixed_rcc_token = QLineEdit()
+    owner.fixed_rcc_token.setEchoMode(QLineEdit.Password)
+    owner.fixed_rcc_token.setPlaceholderText("Token printed by the allocated GPU worker")
+    remote_form.addRow("Local SSH tunnel port", owner.fixed_rcc_port)
+    remote_form.addRow("Session token", owner.fixed_rcc_token)
+    remote_box.hide()
+    owner.fixed_backend.currentIndexChanged.connect(lambda index: remote_box.setVisible(index == 1))
+    ld_layout.addWidget(remote_box)
     owner.fixed_segment_btn = QPushButton("Run focused LD segmentation")
     owner.fixed_segment_btn.setMinimumHeight(34)
     owner.fixed_segment_btn.setToolTip(
