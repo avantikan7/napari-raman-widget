@@ -993,17 +993,33 @@ def _refresh_targets(owner):
     _update_fixed_ui_state(owner)
 
 
-def _reject_selected(owner):
-    if AIMS not in owner.viewer.layers:
+def _review_selection(owner, keep_only=False):
+    targets = owner._fixed.get("targets", [])
+    table = owner.fixed_target_table
+    chosen = {int(table.item(idx.row(), 0).text())
+              for idx in table.selectionModel().selectedRows()}
+    if not chosen and AIMS in owner.viewer.layers:
+        visible = _selected_targets(owner)
+        chosen = {visible[i]["id"] for i in owner.viewer.layers[AIMS].selected_data
+                  if 0 <= i < len(visible)}
+    if not chosen:
+        _say(owner, "Select target rows or LD-center points first.")
         return
-    visible = _selected_targets(owner)
-    indices = sorted(getattr(owner.viewer.layers[AIMS], "selected_data", set()))
-    rejected = set(owner._fixed.get("rejected", set()))
-    for index in indices:
-        if 0 <= index < len(visible):
-            rejected.add(visible[index]["id"])
-    owner._fixed["rejected"] = rejected
+    if keep_only:
+        eligible = {t["id"] for t in targets if t.get("selected", True)}
+        if not chosen <= eligible:
+            _say(owner, "Some chosen droplets fail the current cell-assignment filters.")
+            return
+        owner._fixed["rejected"] = {t["id"] for t in targets} - chosen
+    else:
+        owner._fixed.setdefault("rejected", set()).update(chosen)
+    owner._fixed.update(stage_positions=[], mda_prepared=False)
+    table.clearSelection()
     _refresh_targets(owner)
+
+
+def _reject_selected(owner):
+    _review_selection(owner)
 
 
 def _target_rows(owner, target, use_grid):
@@ -1590,11 +1606,29 @@ def build_fixed_cell_controls(owner):
     owner.fixed_target_summary = QLabel("No focused LD targets yet.")
     owner.fixed_target_summary.setWordWrap(True)
     targets_layout.addWidget(owner.fixed_target_summary)
+    dot_help = QCheckBox('How are the red dots chosen?')
+    dot_rules = QLabel(
+        'For each GFP droplet, the software scores sharpness on every labeled Z plane. On the '
+        'sharpest plane, the red dot marks the mask pixel farthest from the edge. Candidates '
+        'must pass the diameter, Z-span, focus-confidence and enabled edge-plane filters. Focus '
+        'confidence compares the two highest scores. A single-plane droplet receives 1.0 '
+        'automatically. With cell assignment required, the dot must fall inside a cell outline '
+        'at the same XY. A merged mask can still produce a dot. Check the GFP outline and cell '
+        'boundary before keeping a target. Physical beam placement requires calibration. '
+    )
+    dot_rules.setWordWrap(True)
+    dot_rules.hide()
+    dot_help.toggled.connect(dot_rules.setVisible)
+    targets_layout.addWidget(dot_help)
+    targets_layout.addWidget(dot_rules)
 
     owner.fixed_target_table = QTableWidget(0, 7)
     owner.fixed_target_table.setHorizontalHeaderLabels(
         ["LD", "Cell", "Best Z", "Diameter µm", "Focus conf.", "Z span", "Selected"]
     )
+    owner.fixed_target_table.setSelectionBehavior(QTableWidget.SelectRows)
+    owner.fixed_target_table.setSelectionMode(QTableWidget.MultiSelection)
+    owner.fixed_target_table.setToolTip('Click a row to add it to your picks. Click again to remove it.')
     owner.fixed_target_table.setMaximumHeight(220)
     targets_layout.addWidget(owner.fixed_target_table)
 
@@ -1612,6 +1646,9 @@ def build_fixed_cell_controls(owner):
             owner._fixed.update(rejected=set()), _refresh_targets(owner)
         )
     )
+    keep_btn = QPushButton("Keep only selected targets")
+    keep_btn.clicked.connect(lambda _checked=False: _review_selection(owner, keep_only=True))
+    review_buttons.addWidget(keep_btn)
     review_buttons.addWidget(owner.fixed_reject_btn)
     review_buttons.addWidget(owner.fixed_reset_btn)
     targets_layout.addLayout(review_buttons)
