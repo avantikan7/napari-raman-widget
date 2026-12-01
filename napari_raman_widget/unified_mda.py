@@ -187,6 +187,8 @@ def build_extension_controls(owner):
     owner.view_acquisition_btn = QPushButton("Open saved acquisition")
     owner.view_acquisition_btn.clicked.connect(owner.open_acquisition_viewer)
     run.addRow(owner.view_acquisition_btn)
+    from .raman_depth_review import add_depth_button
+    add_depth_button(owner, run)
     # Path mirror for the existing offline viewer, not an editable output setting.
     owner.mda_dir_input = QLineEdit("data/run", panel)
     owner.mda_dir_input.hide()

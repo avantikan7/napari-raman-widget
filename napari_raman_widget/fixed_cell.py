@@ -732,6 +732,7 @@ def _segment_droplets(owner):
             name=AIMS, ndim=3, size=9, face_color="red",
         )
         _assign_cells(owner)
+        _show_review_overlay(owner)
         stop("Segmentation complete")
         _say(owner, f"Focused LD segmentation: {len(targets)} target(s) from "
                     f"{len(np.unique(masks)) - 1} Cellpose object(s).")
@@ -862,6 +863,7 @@ def _segment_cells(owner):
         owner.viewer.add_labels(labels, name=CELLS, opacity=0.35)
         _assign_cells(owner)
         owner.fixed_segment_cells_btn.setEnabled(True)
+        _show_review_overlay(owner)
         _say(owner, f"Segmented {len(np.unique(labels)) - 1} whole cell(s).")
 
     def failed(error):
@@ -888,6 +890,39 @@ def _assign_cells(owner):
     owner._fixed["stage_positions"] = []
     owner._fixed["mda_prepared"] = False
     _refresh_targets(owner)
+
+
+def _show_review_overlay(owner, target_z=None):
+    from napari.utils.colormaps import DirectLabelColormap
+
+    v = owner.viewer
+    layers = v.layers
+    if not all(name in layers for name in (STACK, RAW, AIMS)):
+        return
+    for name in (BEST, CELLMASK, FOCUSED):
+        if name in layers:
+            layers[name].visible = False
+    layers[STACK].colormap = "gray"
+    for name, color, width in ((RAW, "magenta", 1), (CELLS, "cyan", 2)):
+        if name not in layers:
+            continue
+        layer = layers[name]
+        layer.colormap = DirectLabelColormap(color_dict={None: color, 0: "transparent"})
+        layer.contour = width
+        layer.opacity = 1
+    for name in (STACK, RAW, CELLS, AIMS):
+        if name not in layers:
+            continue
+        layer = layers[name]
+        layers.move(layers.index(layer), len(layers) - 1)
+        layer.visible = True
+    # Show a plane containing a selected aim when the current plane has none.
+    aims = layers[AIMS].data
+    z_axis = v.dims.ndim - 3
+    if target_z is not None:
+        v.dims.set_current_step(z_axis, int(target_z))
+    elif len(aims) and v.dims.current_step[z_axis] not in aims[:, 0]:
+        v.dims.set_current_step(z_axis, int(aims[0, 0]))
 
 
 def _export_review(owner):
@@ -954,6 +989,12 @@ def _refresh_targets(owner):
         owner.viewer.layers[AIMS].data = np.asarray(
             [[row["z"], *row["aim"]] for row in targets], float
         ).reshape((-1, 3))
+        points = owner.viewer.layers[AIMS]
+        points.features = points.features.assign(
+            ld_id=np.asarray([row["id"] for row in targets], dtype=int)
+        )
+        points.text = {"string": "LD {ld_id}", "color": "yellow",
+                       "size": 12, "anchor": "upper_left", "translation": [0, 4, 4]}
     grid_points = []
     if owner.fixed_intra_grid_check.isChecked():
         for row in targets:
@@ -1016,6 +1057,7 @@ def _review_selection(owner, keep_only=False):
     owner._fixed.update(stage_positions=[], mda_prepared=False)
     table.clearSelection()
     _refresh_targets(owner)
+    _show_review_overlay(owner)
 
 
 def _reject_selected(owner):
@@ -1045,9 +1087,17 @@ def _build_stage_positions(owner):
         )
     if not targets:
         raise ValueError("No focused LD targets are selected")
-    objective = owner._ensure_current_vandermonde()
-    if not objective or owner.vandermonde is None:
-        raise ValueError("No pixel-to-stage calibration for the active objective")
+    override = owner._fixed.get("stage_calibration_override")
+    if override and override["source"] is owner._fixed.get("source_layer"):
+        from cns_control.vandermonde import load_vandermonde_model
+        objective = override["objective"]
+        model = load_vandermonde_model(override["path"], objective=override["key"])
+    else:
+        override = None
+        objective = owner._ensure_current_vandermonde()
+        model = owner.vandermonde
+        if not objective or model is None:
+            raise ValueError("No pixel-to-stage calibration for the active objective")
     from .raman_selection import selected_positions
     shape = tuple(owner._fixed["stack"].shape[-2:])
     use_grid = owner.fixed_intra_grid_check.isChecked()
@@ -1057,7 +1107,7 @@ def _build_stage_positions(owner):
             sequence,
             _target_rows(owner, target, use_grid),
             shape,
-            owner.vandermonde,
+            model,
             batch=use_grid,
             provenance=True,
             dataset=getattr(owner._fixed.get("source_layer"), "name", None),
@@ -1068,6 +1118,8 @@ def _build_stage_positions(owner):
         position = generated[0]
         sub = position.sequence
         metadata = deepcopy(sub.metadata)
+        if override:
+            metadata["operator_stage_calibration"] = {k: override[k] for k in ("objective", "path", "key")}
         metadata["lipid_droplet"] = dict(
             ld_id=int(target["id"]),
             cell_id=int(target.get("cell_id", 0)),
@@ -1631,6 +1683,12 @@ def build_fixed_cell_controls(owner):
     owner.fixed_target_table.setToolTip('Click a row to add it to your picks. Click again to remove it.')
     owner.fixed_target_table.setMaximumHeight(220)
     targets_layout.addWidget(owner.fixed_target_table)
+    owner.fixed_target_table.cellClicked.connect(
+        lambda r, c: _show_review_overlay(owner, int(owner.fixed_target_table.item(r, 2).text()))
+    )
+    show_overlay = QPushButton("Show GFP, LD outlines and target points")
+    show_overlay.clicked.connect(lambda: _show_review_overlay(owner))
+    targets_layout.addWidget(show_overlay)
 
     review_buttons = QHBoxLayout()
     owner.fixed_reject_btn = QPushButton("Reject selected target(s)")

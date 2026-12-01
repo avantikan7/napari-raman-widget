@@ -409,6 +409,8 @@ def build_dry_run_controls(widget):
         "lipolysis until tracking and volume/flux measurements are validated."
     )
     analyze.addWidget(math_note)
+    from .ld_time_metrics import add_metrics
+    add_metrics(widget, analyze)
 
     # ---------------- 4. REVISIT ----------------
     revisit = step(
