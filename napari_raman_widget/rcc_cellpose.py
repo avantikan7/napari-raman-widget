@@ -36,8 +36,8 @@ def read_line(stream):
 
 def read_array(stream, shape, dtype):
     dtype = np.dtype(dtype)
-    if len(shape) != 3 or any(type(n) is not int or n <= 0 for n in shape):
-        raise ValueError("Expected positive ZYX dimensions")
+    if len(shape) not in (2, 3) or any(type(n) is not int or n <= 0 for n in shape):
+        raise ValueError("Expected positive YX or ZYX dimensions")
     size = math.prod(shape) * dtype.itemsize
     if dtype.kind not in "uif" or size > 2**31:
         raise ValueError("Unsupported stack size or pixel type")
@@ -78,10 +78,14 @@ def remote_masks(stack, model, kwargs, port, token, phase):
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         try:
-            self.connection.settimeout(600)
+            if getattr(self, "connection", None) is not None:
+                self.connection.settimeout(600)
             req = read_line(self.rfile)
             if not hmac.compare_digest(req["token"], self.server.token):
                 raise ValueError("Incorrect worker token")
+            if req.get("probe") is True:
+                send_line(self.wfile, {"status": "ready"})
+                return
             if (req["weights"], req["version"]) != self.server.identity:
                 raise ValueError("Model weights or Cellpose version differs from the microscope PC")
             send_line(self.wfile, {"status": "ready"})
@@ -96,17 +100,77 @@ class Handler(socketserver.StreamRequestHandler):
             send_line(self.wfile, {"error": str(error)})
 
 
+def report_cellpose_progress(wire):
+    import logging
+    import re
+
+    class ProgressHandler(logging.Handler):
+        def emit(self, record):
+            match = re.search(r"(\d{1,3})%\|[^|]*\|\s*(\d+)/(\d+)", record.getMessage())
+            if match:
+                percent, done, total = map(int, match.groups())
+                stage = "Inference batches" if record.name.endswith(".core") else "Cellpose iterations"
+                send_line_prefixed(wire, b"LDPROGRESS ", dict(stage=stage, percent=percent, done=done, total=total))
+
+    logger = logging.getLogger("cellpose")
+    logger.setLevel(logging.INFO)
+    logger.addHandler(ProgressHandler())
+
+
+def send_line_prefixed(wire, prefix, data):
+    wire.write(prefix + json.dumps(data).encode() + b"\n")
+    wire.flush()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--weights", type=Path, required=True)
+    parser.add_argument("--stdio", action="store_true")
     parser.add_argument("--port", type=int, default=48731)
     args = parser.parse_args()
+    if args.stdio:
+        import sys
+        from types import SimpleNamespace
+        import base64
+        wire = os.fdopen(os.dup(1), "wb", buffering=0)
+        os.dup2(2, 1)
     import torch
     from cellpose import models
     if not os.environ.get("SLURM_JOB_ID") or not torch.cuda.is_available():
         parser.error("Start this worker inside an active Slurm GPU allocation")
     identity = digest(args.weights), version("cellpose")
     model = models.CellposeModel(gpu=True, pretrained_model=str(args.weights.resolve()))
+    if args.stdio:
+        # Line-framed base64 keeps Slurm's stdout forwarding binary-safe.
+        token = secrets.token_urlsafe(32)
+        server = SimpleNamespace(identity=identity, model=model, token=token)
+        device = torch.cuda.get_device_properties(torch.cuda.current_device())
+        send_line_prefixed(wire, b"LDDEVICE ", dict(name=device.name, gib=round(device.total_memory / 2**30, 1),
+                                                   sm=device.multi_processor_count))
+        report_cellpose_progress(wire)
+        wire.write(f"LDREADY {token}\n".encode())
+        class Output:
+            def write(self, data):
+                view = memoryview(data).cast("B")
+                for i in range(0, len(view), 12288):
+                    wire.write(b"LD " + base64.b64encode(view[i:i+12288]) + b"\n")
+            def flush(self):
+                pass
+        class Input:
+            def readline(self, limit):
+                return sys.stdin.buffer.readline(limit)
+            def read(self, size):
+                result = bytearray()
+                while len(result) < size:
+                    line = sys.stdin.buffer.readline(16386)
+                    if not line:
+                        raise EOFError("SSH input closed")
+                    result.extend(base64.b64decode(line.strip(), validate=True))
+                return bytes(result)
+        while sys.stdin.buffer.readline() == b"REQUEST\n":
+            Handler.handle(SimpleNamespace(server=server, rfile=Input(), wfile=Output()))
+            wire.write(b"LDEND\n")
+        return
     with socketserver.TCPServer(("127.0.0.1", args.port), Handler) as server:
         server.identity, server.model = identity, model
         server.token = secrets.token_urlsafe(32)

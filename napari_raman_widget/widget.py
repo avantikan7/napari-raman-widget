@@ -1685,6 +1685,8 @@ class HardwareWidget(QWidget):
             return None
         objective = self._current_objective()
         if objective is None:
+            if "(toolbar; model key " in self.objective_combo.currentText():
+                return None
             self._set_objective_combo(
                 [], placeholder="(index unavailable)"
             )
@@ -1704,10 +1706,15 @@ class HardwareWidget(QWidget):
                     continue
                 combo = getattr(selector._combo, "_combo", None)
                 if combo is not None and combo.currentText() != self.core.getStateLabel("Objective"):
-                    self._set_objective_combo([], placeholder="(index unavailable)")
-                    self.vandermonde = None
-                    self.vandermonde_objective = None
-                    self.vandermonde_path = None
+                    key = self._selected_calibration_key() if (
+                        Path(self.sel_vdm_path.text().strip()).name.lower() == "2026_07_23_vandermonde_model.json"
+                        and str(self.core.systemConfigurationFile()).lower().endswith("bakkk_v2.cfg")
+                    ) else None
+                    label = f"{combo.currentText()} (toolbar; model key {key})" if key else "(index unavailable)"
+                    if self.objective_combo.currentText() != label:
+                        self._set_objective_combo([], placeholder=label)
+                    if self.vandermonde_objective != key or not key:
+                        self.vandermonde = self.vandermonde_objective = self.vandermonde_path = None
                     return None
         except Exception as e:
             print(f"[objective index] {e}")
@@ -1741,6 +1748,20 @@ class HardwareWidget(QWidget):
         if callable(refresh):
             refresh()
 
+    def _selected_calibration_key(self):
+        """Map the operator's labeled objective to Jeff's model on the Raman PC."""
+        path = Path(self.sel_vdm_path.text().strip())
+        reader = getattr(self.core, "systemConfigurationFile", None)
+        if callable(reader) and path.name.lower() == "2026_07_23_vandermonde_model.json":
+            config = Path(str(reader() or "")).name.lower()
+            if config.endswith("bakkk_v2.cfg"):
+                keys = {"5-UPLSAPO40X": "3", "6-UPLSAPO60XW": "5"}
+                for selector in getattr(self, "_toolbar_objectives", ()):
+                    if getattr(selector, "_objective_device", None) == "Objective":
+                        return keys.get(selector._combo._combo.currentText())
+                return keys.get(self.core.getStateLabel("Objective"))
+        return self._current_objective()
+
     def _load_vandermonde(self):
         """Load the model entry for the current objective state index."""
         path = self.sel_vdm_path.text().strip()
@@ -1749,7 +1770,7 @@ class HardwareWidget(QWidget):
             self.vandermonde_objective = None
             self.vandermonde_path = None
             return " (no vandermonde)"
-        objective = self._current_objective()
+        objective = self._selected_calibration_key()
         if not objective:
             self.vandermonde = None
             self.vandermonde_objective = None
@@ -1774,7 +1795,7 @@ class HardwareWidget(QWidget):
 
     def _ensure_current_vandermonde(self):
         """Reload whenever hardware and cached objective identities differ."""
-        objective = self._current_objective()
+        objective = self._selected_calibration_key()
         if not objective:
             self.vandermonde = None
             self.vandermonde_objective = None

@@ -15,12 +15,14 @@ BANDS = (1003, 1265, 1300, 1440, 1655, 1742)
 
 
 class DepthReview(QDialog):
-    def __init__(self, folder, parent=None):
+    def __init__(self, folder, parent=None, *, position=None, time=None, target_dir=None):
         super().__init__(parent)
         self.setStyleSheet('QDialog { background: #171a20; } QLabel, QSpinBox { color: #edf1f7; background: #20252d; }')
         folder = Path(folder)
         self.index = AcquisitionIndex.build(folder)
         self.keys = sorted(self.index.raman_files)
+        if position is not None:
+            self.keys = [k for k in self.keys if k.p==position and k.t==time]
         if not self.keys or len({(k.t, k.p) for k in self.keys}) != 1:
             raise ValueError("Choose a single-position, single-time-point depth scan.")
         channels = self.index.image_channel_names
@@ -58,7 +60,7 @@ class DepthReview(QDialog):
             self.heights.append((self.spectra[:, center] - a[:, None] - (b-a)[:, None]*frac).max(1))
         # Prefer the reviewed measurements when this run has one matching QC table.
         tables = list(folder.glob('mask*_QC_*/by_z.csv'))
-        if len(tables) == 1:
+        if len(tables) == 1 and target_dir is None:
             import csv
             with tables[0].open(newline='', encoding='utf-8-sig') as stream:
                 rows = list(csv.DictReader(stream))
@@ -90,7 +92,17 @@ class DepthReview(QDialog):
         for panel in (reference, self.image_ax):
             panel.set_axis_off()
         refdir = folder / 'depth_review_reference'
-        if (refdir / 'gfp.tif').exists():
+        if target_dir is not None:
+            import json
+            meta=json.loads((target_dir/"target.json").read_text(encoding="utf8"))
+            with np.load(target_dir/"reference.npz",allow_pickle=False) as data:
+                ref={name:data[name] for name in data.files}
+            reference.imshow(ref["gfp"],cmap="gray",vmin=np.percentile(ref["gfp"],2),vmax=np.percentile(ref["gfp"],99.7))
+            for name,color in (("cell","cyan"),("mask","magenta")):
+                if ref[name].any(): reference.contour(ref[name],levels=[0.5],colors=color,linewidths=1)
+            reference.set_title(f"Targeting GFP ? Z {meta['best_z_index']}\nCell {meta['cell_id']} ? LD mask {meta['mask_id']}",fontsize=9)
+            self.setWindowTitle(f"{folder.name} ? cell {meta['cell_id']} ? LD mask {meta['mask_id']}")
+        elif (refdir / 'gfp.tif').exists():
             img = tifffile.imread(refdir / 'gfp.tif')
             mask = tifffile.imread(refdir / 'mask.tif') > 0
             ys, xs = np.where(mask)
@@ -104,7 +116,7 @@ class DepthReview(QDialog):
         self.inspector = None
         self.membrane_ax = None
         membrane_file = refdir / 'membrane_reference.json'
-        if membrane_file.exists():
+        if target_dir is None and membrane_file.exists():
             import json
             info = json.loads(membrane_file.read_text())
             self.membrane_source = Path(info['source'])
@@ -144,6 +156,11 @@ class DepthReview(QDialog):
         controls=QVBoxLayout()
         body.addLayout(controls)
         controls.addWidget(QLabel('Paired GFP + Raman'))
+        if target_dir is not None:
+            from .target_review import set_t0
+            t0=QPushButton("Use this droplet as T0")
+            t0.clicked.connect(lambda: set_t0(parent,self,folder,target_dir,meta,ref))
+            controls.addWidget(t0)
         self.depth_label = QLabel()
         controls.addWidget(self.depth_label)
         self.spin=QSpinBox()

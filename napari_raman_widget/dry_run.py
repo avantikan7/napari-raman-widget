@@ -9,9 +9,11 @@ No microscope, camera or DAQ is touched.
 from __future__ import annotations
 
 import csv
+from time import monotonic
 from pathlib import Path
 
 import numpy as np
+from qtpy.QtCore import QTimer
 from qtpy.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel,
     QPushButton, QSpinBox, QVBoxLayout,
@@ -280,6 +282,8 @@ def build_dry_run_controls(widget):
     widget.dry_link_check.setChecked(True)
     advanced_layout.addWidget(widget.dry_link_check)
     seg.addWidget(widget.dry_advanced_box)
+    widget.dry_timing = QLabel("Segmentation idle")
+    seg.addWidget(widget.dry_timing)
 
     btn_row = QHBoxLayout()
     widget.dry_plane_btn = QPushButton("Segment current plane")
@@ -327,6 +331,9 @@ def build_dry_run_controls(widget):
     widget.dry_baseline_btn = QPushButton("Set accepted targets as T0 identities")
     widget.dry_baseline_btn.setMinimumHeight(34)
     qc.addWidget(widget.dry_baseline_btn)
+
+    from .tracking_preview import add_preview
+    add_preview(widget, qc)
 
     # ---------------- 2. TRACK ----------------
     track = step(
@@ -777,6 +784,34 @@ def _segment(widget, current_only):
     for b in (widget.dry_plane_btn, widget.dry_all_btn, widget.dry_open_btn, widget.dry_layer_btn):
         b.setEnabled(False)
 
+    started = monotonic()
+    planes_started = None
+    completed = 0
+    phase = "Starting segmentation"
+    finish_estimate = None
+    timer = QTimer(widget.dry_timing)
+    timer.setInterval(1000)
+
+    def update_timing():
+        now = monotonic()
+        eta = "estimating"
+        if finish_estimate is not None:
+            eta = f"~{max(1, round(finish_estimate - now))} s remaining for planes"
+        widget.dry_timing.setText(
+            f"{phase} | {completed}/{len(zs)} planes | Elapsed {int(now - started)} s | ETA {eta}"
+        )
+
+    def stop_timing(status):
+        timer.stop()
+        timer.deleteLater()
+        widget.dry_timing.setText(
+            f"{status} | {completed}/{len(zs)} planes | Elapsed {int(monotonic() - started)} s"
+        )
+
+    timer.timeout.connect(update_timing)
+    update_timing()
+    timer.start()
+
     @thread_worker
     def work():
         model = None
@@ -793,6 +828,7 @@ def _segment(widget, current_only):
         else:
             yield ("msg", "running BODIPY threshold + watershed...")
 
+        yield ("ready", monotonic())
         for n, z in enumerate(zs, 1):
             plane = stack[z]
             lo, hi = np.percentile(plane, [1, 99.8])
@@ -825,7 +861,7 @@ def _segment(widget, current_only):
             accepted = np.where(keep, masks, 0).astype(np.uint32)
             yield ("plane", z, masks.astype(np.uint32), accepted, targets, n)
 
-    def finish(_=None):
+    def finalize():
         if link:
             from raman_mda_engine.aiming.droplets import link_labels_across_z
 
@@ -856,16 +892,41 @@ def _segment(widget, current_only):
         for b in (widget.dry_plane_btn, widget.dry_all_btn, widget.dry_open_btn, widget.dry_layer_btn):
             b.setEnabled(True)
 
+    def finish(_=None):
+        try:
+            finalize()
+        except Exception as exc:
+            failed(exc)
+        else:
+            stop_timing("Segmentation complete")
+
     def failed(exc):
+        stop_timing("Segmentation failed")
         _say(widget, f"segmentation failed -- {exc}")
         for b in (widget.dry_plane_btn, widget.dry_all_btn, widget.dry_open_btn, widget.dry_layer_btn):
             b.setEnabled(True)
 
     def on_yield(msg):
+        nonlocal phase, planes_started, completed, finish_estimate
+        if msg[0] == "ready":
+            planes_started = msg[1]
+            phase = "Segmenting"
+            update_timing()
+            return
         if msg[0] == "msg":
+            phase = msg[1]
+            update_timing()
             _say(widget, msg[1])
             return
         _, z, raw_masks, masks, targets, n = msg
+        completed = n
+        now = monotonic()
+        if n < len(zs):
+            finish_estimate = now + (now - planes_started) / n * (len(zs) - n)
+        else:
+            phase = "Finalizing targets"
+            finish_estimate = None
+        update_timing()
         # Linking across Z uses the accepted droplet masks, while the separate
         # RAW_LABELS layer remains available for diagnosing Cellpose itself.
         widget._dry["raw_masks"][z] = masks

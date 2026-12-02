@@ -113,7 +113,7 @@ def refresh_control_hub(owner) -> None:
     if not objective_index:
         objective = getattr(owner, "objective_combo", None)
         combo_text = objective.currentText() if objective is not None else ""
-        if combo_text not in {"(connect first)", "(index unavailable)"}:
+        if combo_text.isdigit():
             objective_index = combo_text
 
     objective_label = ""
@@ -158,7 +158,14 @@ def refresh_control_hub(owner) -> None:
     # the card synchronized with the active objective whenever it refreshes.
     path_control = getattr(owner, "sel_vdm_path", None)
     calibration_path = path_control.text().strip() if path_control is not None else ""
-    if connected and objective_index and calibration_path:
+    key_reader = getattr(owner, '_selected_calibration_key', None)
+    model_key = key_reader() if connected and callable(key_reader) else objective_index
+    if model_key and not objective_index and selected_cfg_widget is not None:
+        index_widget = getattr(owner, "objective_combo", None)
+        display = index_widget.currentText() if index_widget is not None else ""
+        if "(toolbar; model key " in display:
+            objective_text = display
+    if connected and model_key and calibration_path:
         ensure = getattr(owner, "_ensure_current_vandermonde", None)
         if callable(ensure):
             try:
@@ -168,11 +175,11 @@ def refresh_control_hub(owner) -> None:
     loaded_objective = str(getattr(owner, "vandermonde_objective", "") or "")
     calibration = bool(
         owner.vandermonde is not None
-        and objective_index
-        and loaded_objective == objective_index
+        and model_key
+        and loaded_objective == model_key
     )
     if calibration:
-        calibration_text = f"Loaded · index {objective_index}"
+        calibration_text = f"Loaded · model key {model_key}"
         calibration_level = "ready"
     elif calibration_path and connected:
         calibration_text = f"Not loaded · index {objective_index or '?'}"
@@ -329,7 +336,9 @@ def tabify_shared_mda(owner) -> bool:
     for bar in main_window.findChildren(QTabBar):
         titles = [bar.tabText(i).replace("&", "") for i in range(bar.count())]
         if all(title in titles for title in ("Raman", "MDA", "3D LD Targeting", "LD Tracking")):
-            bar.moveTab(titles.index("MDA"), titles.index("Raman") + 1)
+            for pos, title in enumerate(("Raman", "MDA", "3D LD Targeting", "LD Tracking")):
+                current = [bar.tabText(i).replace("&", "") for i in range(bar.count())]
+                bar.moveTab(current.index(title), pos)
             break
     anchor.raise_()
     return True

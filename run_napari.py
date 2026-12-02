@@ -1,4 +1,4 @@
-﻿# run_napari.py
+# run_napari.py
 """Entry point: launches napari with the CNS Raman widget docked on the right."""
 
 import os
@@ -176,6 +176,8 @@ if __name__ == "__main__":
         ),
     )
 
+    from napari_raman_widget.intensity_histogram import install_histogram
+    install_histogram(viewer, widget)
     QTimer.singleShot(0, widget.connect)
     napari.run()
 

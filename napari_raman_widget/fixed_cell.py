@@ -180,12 +180,30 @@ def focused_droplet_targets(
     focused = np.zeros(labels.shape, np.uint32)
     targets = []
     next_label = 1
+    from scipy.ndimage import find_objects
     ids = np.unique(labels)
     ids = ids[ids != 0]
+    # Compact sparse external label IDs before building the bounding-box index.
+    if len(ids) and int(ids[-1]) > 4 * len(ids):
+        indexed = np.searchsorted(np.r_[0, ids], labels)
+        boxes = find_objects(indexed)
+    else:
+        indexed = None
+        boxes = find_objects(labels)
     for done, source_label in enumerate(ids):
-        if progress is not None:
+        if progress is not None and done % 32 == 0:
             progress(done, len(ids))
-        z_indices = np.flatnonzero(np.any(labels == source_label, axis=(1, 2)))
+        if progress is not None and done == len(ids)-1:
+            progress(len(ids), len(ids))
+        zz, yy, xx = boxes[done if indexed is not None else int(source_label)-1]
+        # Two pixels for mask dilation plus one for the Sobel kernel.
+        roi = (slice(max(0, yy.start-3), min(stack.shape[1], yy.stop+3)),
+               slice(max(0, xx.start-3), min(stack.shape[2], xx.stop+3)))
+        local = labels[(zz, *roi)] == source_label
+        areas = local.sum(axis=(1, 2))
+        if area_px_to_diameter_um(int(areas.max()), scale) < min_diameter_um:
+            continue
+        z_indices = np.flatnonzero(areas) + zz.start
         z_span = int(len(z_indices))
         if z_span < int(min_z_span):
             continue
@@ -193,7 +211,7 @@ def focused_droplet_targets(
             continue
 
         scores = [
-            tenengrad_score(stack[z], labels[z] == source_label)
+            tenengrad_score(stack[(z, *roi)], local[z-zz.start])
             for z in z_indices
         ]
         order = np.argsort(scores)[::-1]
@@ -279,6 +297,8 @@ def assign_targets_to_cells(targets, cell_labels, *, require_cell=True, max_per_
 
 
 def _update_fixed_ui_state(owner):
+    from .target_review import update_coordinates
+    update_coordinates(owner)
     """Progressively enable the fixed-cell workflow without touching hardware."""
     fixed = getattr(owner, "_fixed", {}) or {}
     has_stack = fixed.get("stack") is not None
@@ -289,7 +309,7 @@ def _update_fixed_ui_state(owner):
     for name, enabled in (
         ("fixed_focus_btn", has_stack),
         ("fixed_segment_btn", has_stack and not getattr(owner, "_ld_busy", False)),
-        ("fixed_segment_cells_btn", has_cellmask),
+        ("fixed_segment_cells_btn", has_cellmask and not getattr(owner, "_cell_busy", False)),
         ("fixed_validate_btn", has_targets),
         ("fixed_prepare_btn", has_positions),
     ):
@@ -455,6 +475,8 @@ def _update_physical_summary(owner):
 
 
 def _axis_labels(owner, layer, data_ndim):
+    if getattr(layer, "metadata", {}).get("lipiddrop_display_axes") == "czyx" and data_ndim == 4:
+        return tuple("czyx")
     source = getattr(getattr(layer, "source", None), "path", None)
     if source and str(source).lower().endswith((".tif", ".tiff")):
         import tifffile
@@ -531,7 +553,7 @@ def _use_bodipy(owner):
         _say(owner, f"Could not use BODIPY layer: {error}")
         return
     owner._fixed.update(cell_labels=None, cellmask_image=None, nuclei_image=None)
-    for name in (STACK, BEST, RAW, FOCUSED, AIMS, GRID, CELLMASK, CELLS):
+    for name in ("GFP threshold preview", STACK, BEST, _BINARY, RAW, FOCUSED, AIMS, GRID, CELLMASK, CELLS):
         _remove(owner, name)
     owner.viewer.add_image(
         stack, name=STACK, colormap="green", blending="additive",
@@ -603,6 +625,149 @@ class _LDProgress(QObject):
     scored = Signal(int, int)
 
 
+_BINARY = "fixed-cell GFP binary mask"
+
+def _set_ld_method_tips(combo):
+    tips = {
+        "cellpose": "Uses the selected trained model to predict individual droplet masks.",
+        "manual": "Marks every voxel whose GFP intensity exceeds your chosen cutoff.",
+        "otsu": "Chooses one stack-wide cutoff that best separates dim and bright intensity classes.",
+        "li": "Iteratively chooses the stack-wide cutoff that minimizes cross entropy.",
+        "entropy": "Chooses the cutoff that maximizes the combined histogram entropy of background and foreground.",
+        "watershed": "Starts with the Otsu mask and splits connected regions around peaks in distance from the edge.",
+    }
+    for index in range(combo.count()):
+        combo.setItemData(index, tips[combo.itemData(index)], Qt.ToolTipRole)
+    combo.view().setMouseTracking(True)
+    def update_tip(index):
+        combo.setToolTip("Choose one method for BODIPY lipid droplets: Cellpose, manual intensity, Otsu, Li, maximum entropy, or watershed.\n" + combo.itemData(index, Qt.ToolTipRole))
+    combo.currentIndexChanged.connect(update_tip)
+    update_tip(combo.currentIndex())
+
+def _add_ld_method(owner, form):
+    combo = QComboBox()
+    for title, method in (("Cellpose", "cellpose"), ("Manual intensity", "manual"),
+                          ("Otsu", "otsu"), ("Li (minimum cross entropy)", "li"),
+                          ("Maximum entropy (Kapur)", "entropy"),
+                          ("Watershed (Otsu foreground)", "watershed")):
+        combo.addItem(title, method)
+    _set_ld_method_tips(combo)
+    combo.setMaxVisibleItems(5)
+    form.insertRow(0, "Droplet segmentation", combo)
+    form.labelForField(combo).setToolTip("Choose one method for BODIPY lipid droplets: Cellpose, manual intensity, Otsu, Li, maximum entropy, or watershed.")
+    cutoff = QDoubleSpinBox()
+    cutoff.setRange(-1e12, 1e12)
+    cutoff.setDecimals(3)
+    cutoff.setToolTip("Foreground is GFP intensity above this value in the original stack.")
+    form.insertRow(1, "Manual GFP cutoff", cutoff)
+    cutoff.setEnabled(False)
+    combo.currentIndexChanged.connect(lambda _: cutoff.setEnabled(combo.currentData() == "manual"))
+    owner.fixed_ld_method = combo
+    owner.fixed_ld_cutoff = cutoff
+    _add_binary_preview(owner, form)
+
+
+def _wire_method_rows(owner, form, remote_box):
+    def update(*_):
+        def visible(field, enabled):
+            field.setVisible(enabled)
+            label = form.labelForField(field)
+            if label is not None:
+                label.setVisible(enabled)
+        cellpose = owner.fixed_ld_method.currentData() == "cellpose"
+        for field in (owner.fixed_z_mode, owner.fixed_ld_model_combo, owner.fixed_ld_browse):
+            visible(field, cellpose)
+        visible(owner.fixed_ld_cutoff, owner.fixed_ld_method.currentData() == "manual")
+        visible(owner.fixed_binary_preview, not cellpose)
+        remote_box.setVisible(owner.fixed_backend.currentIndex() == 1)
+    owner.fixed_ld_method.currentIndexChanged.connect(update)
+    owner.fixed_backend.currentIndexChanged.connect(update)
+    update()
+
+
+def _add_binary_preview(owner, form):
+    preview = QPushButton("Preview GFP binary mask")
+    form.insertRow(2, preview)
+    owner.fixed_binary_preview = preview
+    def refresh(*_):
+        preview.setEnabled(owner.fixed_ld_method.currentData() != "cellpose" and
+                           not getattr(owner, "_binary_preview_busy", False))
+    def run():
+        from napari.qt.threading import thread_worker
+        stack = owner._fixed.get("stack")
+        if stack is None:
+            _say(owner, "Load a GFP Z-stack first")
+            return
+        method = owner.fixed_ld_method.currentData()
+        cutoff = owner.fixed_ld_cutoff.value()
+        owner._binary_preview_busy = True
+        refresh()
+        @thread_worker
+        def work():
+            return _binary_threshold(stack, method, cutoff)
+        def show(result):
+            if owner._fixed.get("stack") is not stack:
+                return
+            binary, threshold = result
+            name = "GFP threshold preview"
+            _remove(owner, name)
+            owner.viewer.add_labels(binary.astype(np.uint8), name=name, opacity=0.35)
+            _say(owner, f"{method} binary preview: GFP > {threshold:.3f}")
+        def end():
+            owner._binary_preview_busy = False
+            refresh()
+        worker = work()
+        worker.returned.connect(show)
+        worker.errored.connect(lambda err: _say(owner, str(err)))
+        worker.finished.connect(end)
+        owner._binary_preview_worker = worker
+        worker.start()
+    owner.fixed_ld_method.currentIndexChanged.connect(refresh)
+    preview.clicked.connect(run)
+    refresh()
+
+def _binary_threshold(stack, method, cutoff):
+    from scipy import ndimage as ndi
+    from skimage.filters import threshold_li, threshold_otsu
+    from skimage.segmentation import watershed
+    values = stack[np.isfinite(stack)]
+    if not values.size:
+        raise ValueError("GFP stack contains no finite intensities")
+    if method != "manual":
+        if values.min() == values.max():
+            cutoff = float(values[0])
+        elif method == "entropy":
+            counts, edges = np.histogram(values, bins=256)
+            prob = counts / counts.sum()
+            plog = prob * np.log(np.where(prob > 0, prob, 1))
+            mass = prob.cumsum()
+            partial = plog.cumsum()
+            valid = (mass > 0) & (mass < 1-1e-12)
+            score = np.full(256, -np.inf)
+            m = mass[valid]
+            score[valid] = np.log(m*(1-m)) - partial[valid]/m - (partial[-1]-partial[valid])/(1-m)
+            cutoff = np.nextafter(edges[np.argmax(score)+1], -np.inf)
+        elif method == "li":
+            cutoff = threshold_li(values)
+        else:
+            cutoff = threshold_otsu(values)
+    binary = np.isfinite(stack) & (stack > cutoff)
+    return binary, float(cutoff)
+
+
+def _intensity_labels(stack, method, cutoff):
+    from scipy import ndimage as ndi
+    from skimage.segmentation import watershed
+    binary, cutoff = _binary_threshold(stack, method, cutoff)
+    if method == "watershed" and binary.any():
+        from skimage.morphology import local_maxima
+        distance = ndi.distance_transform_edt(np.pad(binary, 1))[1:-1,1:-1,1:-1]
+        markers = ndi.label(local_maxima(distance) & binary)[0]
+        masks = watershed(-distance, markers, mask=binary)
+    else:
+        masks = ndi.label(binary)[0]
+    return masks.astype(np.uint32), float(cutoff)
+
 def _segment_droplets(owner):
     if getattr(owner, "_ld_busy", False):
         return
@@ -612,7 +777,9 @@ def _segment_droplets(owner):
         _say(owner, "Load a BODIPY Z-stack first")
         return
     try:
-        model_name = owner._selected_cellpose_model(owner.fixed_ld_model_combo)
+        method = owner.fixed_ld_method.currentData()
+        cutoff = owner.fixed_ld_cutoff.value()
+        model_name = owner._selected_cellpose_model(owner.fixed_ld_model_combo) if method == "cellpose" else None
     except Exception as error:
         _say(owner, str(error))
         return
@@ -637,7 +804,7 @@ def _segment_droplets(owner):
         grid_spacing_um=float(owner.fixed_grid_spacing_input.value()),
         grid_margin_um=float(owner.fixed_grid_margin_input.value()),
     )
-    remote = owner.fixed_backend.currentIndex() == 1
+    remote = method == "cellpose" and owner.fixed_backend.currentIndex() == 1
     port = owner.fixed_rcc_port.value()
     token = owner.fixed_rcc_token.text().strip()
     if remote and not token:
@@ -686,17 +853,20 @@ def _segment_droplets(owner):
     timer.start(1000)
     render()
     owner.fixed_segment_btn.setEnabled(False)
-    _say(owner, f"Loading Cellpose model {model_name}…")
+    _say(owner, f"Starting segmentation: {model_name or method}…")
 
     @thread_worker
     def work():
-        from raman_mda_engine.aiming._cellpose import (
-            eval_cellpose_model, new_cellpose_model,
-        )
-        if remote:
+        used = kwargs
+        if method != "cellpose":
+            signals.phase.emit(f"Thresholding GFP ({method})")
+            masks, actual = _intensity_labels(stack, method, cutoff)
+            used = {"method": method, "threshold": actual}
+        elif remote:
             from .rcc_cellpose import remote_masks
             masks = remote_masks(stack, model_name, kwargs, port, token, signals.phase.emit)
         else:
+            from raman_mda_engine.aiming._cellpose import eval_cellpose_model, new_cellpose_model
             model = new_cellpose_model(model_name, gpu=False)
             phase_name = "Cellpose inference + stitching" if kwargs["stitch_threshold"] else "Cellpose inference"
             signals.phase.emit(f"{phase_name} ({stack.shape[0]} planes)")
@@ -711,7 +881,7 @@ def _segment_droplets(owner):
         focused, targets = focused_droplet_targets(
             stack, masks, progress=signals.scored.emit, **target_params
         )
-        return masks.astype(np.uint32), focused, targets, kwargs
+        return masks.astype(np.uint32), focused, targets, used
 
     def finished(result):
         if owner._fixed.get('stack') is not stack:
@@ -723,8 +893,10 @@ def _segment_droplets(owner):
             rejected=set(), stage_positions=[], mda_prepared=False,
             cellpose_kwargs=used_kwargs,
         )
-        for name in (RAW, FOCUSED, AIMS, GRID):
+        for name in (_BINARY, RAW, FOCUSED, AIMS, GRID):
             _remove(owner, name)
+        if method != "cellpose":
+            owner.viewer.add_labels((masks > 0).astype(np.uint8), name=_BINARY, visible=False)
         owner.viewer.add_labels(masks, name=RAW, opacity=0.18)
         owner.viewer.add_labels(focused, name=FOCUSED, opacity=0.55)
         owner.viewer.add_points(
@@ -735,7 +907,7 @@ def _segment_droplets(owner):
         _show_review_overlay(owner)
         stop("Segmentation complete")
         _say(owner, f"Focused LD segmentation: {len(targets)} target(s) from "
-                    f"{len(np.unique(masks)) - 1} Cellpose object(s).")
+                    f"{len(np.unique(masks)) - 1} {method} object(s).")
 
     def failed(error):
         stop("Segmentation failed")
@@ -761,6 +933,7 @@ def _reset_boundary(owner, mode):
     owner.dapi_seed_btn.setVisible(mode == "Brightfield + DAPI seeds")
     _remove(owner, CELLMASK)
     _clear_cell_results(owner)
+    _say(owner, f"Select the boundary image for {mode}.")
 
 
 def _use_cellmask(owner, nuclei=False):
@@ -796,6 +969,8 @@ def _use_cellmask(owner, nuclei=False):
 
 def _segment_cells(owner):
     from napari.qt.threading import thread_worker
+    if getattr(owner, "_cell_busy", False):
+        return
     image = owner._fixed.get("cellmask_image")
     if image is None:
         _say(owner, "Load a matching boundary image first")
@@ -812,34 +987,75 @@ def _segment_cells(owner):
         return
     scale = _objective_scale(owner)
     diameter_px = float(owner.fixed_cell_diam_input.value()) / scale.mean_um
+    flow = float(owner.fixed_cell_flow_input.value())
+    probability = float(owner.fixed_cell_prob_input.value())
+    remote = owner.fixed_backend.currentIndex() == 1
+    port = owner.fixed_rcc_port.value()
+    token = owner.fixed_rcc_token.text().strip()
+    if remote and not token:
+        _say(owner, "Connect to the RCC GPU before segmenting cell boundaries.")
+        return
+    owner._cell_busy = True
     owner.fixed_segment_cells_btn.setEnabled(False)
+    started = monotonic()
+    timing_key = (remote, mode, str(model_name), image.shape, diameter_px, flow, probability)
+    timings = getattr(owner, "_cell_run_times", {})
+    previous = timings.get(timing_key)
+    phase = ["Loading whole-cell model"]
+
+    def render():
+        elapsed = monotonic() - started
+        remaining = previous - elapsed if previous is not None else None
+        suffix = (f" | estimated remaining {remaining:.0f} s" if remaining is not None and remaining >= 1
+                  else " | estimating from first run" if previous is None else " | finishing estimate exceeded")
+        owner.fixed_cell_progress.setText(f"{phase[0]} | elapsed {elapsed:.0f} s{suffix}")
+
+    timer = QTimer(owner.fixed_cell_progress)
+    timer.timeout.connect(render)
+    timer.start(1000)
+    render()
+
+    def progress(name):
+        phase[0] = name
+        render()
+
+    def stop(message, completed=False):
+        timer.stop()
+        timer.deleteLater()
+        owner._cell_busy = False
+        elapsed = monotonic() - started
+        if completed:
+            timings[timing_key] = elapsed
+            owner._cell_run_times = timings
+        owner.fixed_cell_progress.setText(f"{message} | elapsed {elapsed:.0f} s")
+        _update_fixed_ui_state(owner)
 
     @thread_worker
     def work():
         from raman_mda_engine.aiming._cellpose import (
             eval_cellpose_model, new_cellpose_model,
         )
-        model = new_cellpose_model(model_name)
-        labels = np.asarray(
-            eval_cellpose_model(
-                model,
-                image,
-                diameter=diameter_px,
-                flow_threshold=float(owner.fixed_cell_flow_input.value()),
-                cellprob_threshold=float(owner.fixed_cell_prob_input.value()),
-                normalize=True,
-                do_3D=False,
-                channel_axis=None,
-                min_size=25,
-            ),
-            dtype=np.uint32,
-        )
+        if remote:
+            from .rcc_cellpose import remote_masks
+            def evaluate(plane, **options):
+                return remote_masks(plane, model_name, options, port, token, lambda _: None)
+        else:
+            model = new_cellpose_model(model_name, gpu=False)
+            def evaluate(plane, **options):
+                return eval_cellpose_model(model, plane, **options)
+        backend = "RCC GPU" if remote else "microscope CPU"
+        yield f"Segmenting {mode.split(' +')[0]} cell boundaries on {backend}"
+        labels = np.asarray(evaluate(image, diameter=diameter_px, flow_threshold=flow,
+                                     cellprob_threshold=probability, normalize=True, do_3D=False,
+                                     channel_axis=None, min_size=25), dtype=np.uint32)
 
         if mode == "Brightfield + DAPI seeds":
             from skimage.segmentation import watershed, relabel_sequential
             from skimage.filters import sobel
-            markers = np.asarray(eval_cellpose_model(model, nuclei, normalize=True,
+            yield "Segmenting DAPI nuclei"
+            markers = np.asarray(evaluate(nuclei, normalize=True,
                                     do_3D=False, channel_axis=None, min_size=25))
+            yield "Splitting cell boundaries using DAPI seeds"
             result = np.zeros_like(labels)
             next_id = 1
             edges = sobel(image)
@@ -856,21 +1072,22 @@ def _segment_cells(owner):
 
     def finished(labels):
         if owner._fixed.get("cellmask_image") is not image or owner.boundary_mode.currentText() != mode or owner._fixed.get("nuclei_image") is not nuclei:
-            _update_fixed_ui_state(owner)
+            stop("Inputs changed; result discarded")
             return
         owner._fixed["cell_labels"] = labels
         _remove(owner, CELLS)
         owner.viewer.add_labels(labels, name=CELLS, opacity=0.35)
         _assign_cells(owner)
-        owner.fixed_segment_cells_btn.setEnabled(True)
+        stop("Whole-cell segmentation complete", completed=True)
         _show_review_overlay(owner)
         _say(owner, f"Segmented {len(np.unique(labels)) - 1} whole cell(s).")
 
     def failed(error):
-        owner.fixed_segment_cells_btn.setEnabled(True)
+        stop("Whole-cell segmentation failed")
         _say(owner, f"CellMask segmentation failed: {error}")
 
     worker = work()
+    worker.yielded.connect(progress)
     worker.returned.connect(finished)
     worker.errored.connect(failed)
     worker.start()
@@ -890,6 +1107,33 @@ def _assign_cells(owner):
     owner._fixed["stage_positions"] = []
     owner._fixed["mda_prepared"] = False
     _refresh_targets(owner)
+
+
+def _install_review_hover(owner):
+    if hasattr(owner, "_review_hover_callback"):
+        return
+    viewer = owner.viewer
+
+    def value_at(layer, position):
+        indices = np.rint(layer.world_to_data(position)).astype(int)
+        if any(i < 0 or i >= size for i, size in zip(indices, layer.data.shape)):
+            return 0
+        return int(layer.data[tuple(indices)])
+
+    def hover(_viewer, event):
+        label = owner.fixed_hover_label
+        if not label.isVisible():
+            return
+        layers = viewer.layers
+        cell = value_at(layers[CELLS], event.position) if CELLS in layers else 0
+        ld = value_at(layers[RAW], event.position) if RAW in layers else 0
+        text = f"Cell {cell or '—'}   |   LD mask {ld or '—'}"
+        if label.text() != text:
+            label.setText(text)
+
+    viewer.mouse_move_callbacks.append(hover)
+    owner._review_hover_callback = hover
+
 
 
 def _show_review_overlay(owner, target_z=None):
@@ -1140,6 +1384,8 @@ def _validate_stage(owner):
         positions = _build_stage_positions(owner)
     except Exception as error:
         owner._fixed["stage_positions"] = []
+        from .target_review import update_coordinates
+        update_coordinates(owner)
         owner.fixed_stage_status.setText(f"Validation failed: {error}")
         _say(owner, f"Pixel→stage validation failed: {error}")
         return False
@@ -1148,6 +1394,8 @@ def _validate_stage(owner):
         _say(owner, "Pixel→stage validation returned non-finite XYZ")
         return False
     owner._fixed["stage_positions"] = positions
+    from .target_review import update_coordinates
+    update_coordinates(owner)
     owner.fixed_stage_status.setText(
         f"Validated {len(positions)} target(s): "
         f"X={xyz[:,0].min():.2f}..{xyz[:,0].max():.2f} µm; "
@@ -1159,12 +1407,13 @@ def _validate_stage(owner):
 
 
 def _prepare_mda(owner):
-    if not owner._fixed.get("stage_positions") and not _validate_stage(owner):
+    if not _validate_stage(owner):
         return
     try:
         from useq import MDASequence
         from .unified_mda import apply_prepared_positions
-        positions = owner._fixed["stage_positions"]
+        from .target_review import capture
+        positions = capture(owner, owner._fixed["stage_positions"])
         owner.selection_results = dict(
             selection_type="fixed_cell_droplets",
             sources=[],
@@ -1391,6 +1640,7 @@ def build_fixed_cell_controls(owner):
         "2.5D runs Cellpose do_3D=True with axial anisotropy."
     )
     basic_form.addRow("Z segmentation mode", owner.fixed_z_mode)
+    _add_ld_method(owner, basic_form)
 
     owner.fixed_ld_model_combo = QComboBox()
     for name in _cellpose_model_names():
@@ -1519,9 +1769,10 @@ def build_fixed_cell_controls(owner):
 
     owner.fixed_backend = QComboBox()
     owner.fixed_backend.addItems(["Microscope PC (CPU)", "RCC GPU"])
-    backend_form = QFormLayout()
-    backend_form.addRow("Run Cellpose on", owner.fixed_backend)
-    ld_layout.addLayout(backend_form)
+    compute_group = QGroupBox("Cellpose compute")
+    compute_form = QFormLayout(compute_group)
+    compute_form.addRow("Run Cellpose on", owner.fixed_backend)
+    segment_layout.insertWidget(0, compute_group)
     remote_box = QGroupBox("RCC worker connection")
     remote_form = QFormLayout(remote_box)
     owner.fixed_rcc_port = QSpinBox()
@@ -1532,9 +1783,11 @@ def build_fixed_cell_controls(owner):
     owner.fixed_rcc_token.setPlaceholderText("Token printed by the allocated GPU worker")
     remote_form.addRow("Local SSH tunnel port", owner.fixed_rcc_port)
     remote_form.addRow("Session token", owner.fixed_rcc_token)
+    from .rcc_connect import add_connection_controls
+    add_connection_controls(owner, remote_form)
     remote_box.hide()
-    owner.fixed_backend.currentIndexChanged.connect(lambda index: remote_box.setVisible(index == 1))
-    ld_layout.addWidget(remote_box)
+    compute_form.addRow(remote_box)
+    _wire_method_rows(owner, basic_form, remote_box)
     owner.fixed_segment_btn = QPushButton("Run focused LD segmentation")
     owner.fixed_segment_btn.setMinimumHeight(34)
     owner.fixed_segment_btn.setToolTip(
@@ -1637,6 +1890,9 @@ def build_fixed_cell_controls(owner):
         lambda _checked=False: _segment_cells(owner)
     )
     cell_layout.addWidget(owner.fixed_segment_cells_btn)
+    owner.fixed_cell_progress = QLabel("Whole-cell segmentation idle")
+    owner.fixed_cell_progress.setWordWrap(True)
+    cell_layout.addWidget(owner.fixed_cell_progress)
     review_step_layout.addWidget(cell_group)
 
     targets_group = QGroupBox("Focused LD targets")
@@ -1683,6 +1939,10 @@ def build_fixed_cell_controls(owner):
     owner.fixed_target_table.setToolTip('Click a row to add it to your picks. Click again to remove it.')
     owner.fixed_target_table.setMaximumHeight(220)
     targets_layout.addWidget(owner.fixed_target_table)
+    owner.fixed_hover_label = QLabel("Hover inside a cell or droplet")
+    owner.fixed_hover_label.setStyleSheet("color: #ffdf55")
+    targets_layout.addWidget(owner.fixed_hover_label)
+    _install_review_hover(owner)
     owner.fixed_target_table.cellClicked.connect(
         lambda r, c: _show_review_overlay(owner, int(owner.fixed_target_table.item(r, 2).text()))
     )
@@ -1743,6 +2003,8 @@ def build_fixed_cell_controls(owner):
     owner.fixed_stage_status = QLabel("Stage targets not validated.")
     owner.fixed_stage_status.setWordWrap(True)
     target_layout.addWidget(owner.fixed_stage_status)
+    from .target_review import add_coordinates
+    add_coordinates(owner, target_layout)
 
     owner.fixed_prepare_btn = QPushButton("Send targets to shared Raman MDA")
     owner.fixed_prepare_btn.setMinimumHeight(34)
@@ -1755,6 +2017,8 @@ def build_fixed_cell_controls(owner):
     )
     target_layout.addWidget(owner.fixed_prepare_btn)
     layout.addWidget(target_step)
+    from .target_review import add_step
+    add_step(owner, layout)
 
     owner.fixed_status = QLabel("Fixed-cell validation mode ready.")
     owner.fixed_status.setWordWrap(True)

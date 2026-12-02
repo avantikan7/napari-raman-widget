@@ -533,6 +533,13 @@ class AcquisitionController(QObject):
                     else:
                         self.writer.close(status=reason)
                     reason = self.writer.completion_status
+                    if reason == "completed" and hasattr(owner, "review_run_button"):
+                        from .target_review import completed
+                        try:
+                            completed(owner, self.active_sequence, self.writer.path)
+                        except Exception as exc:
+                            owner.review_run_button.setEnabled(False)
+                            owner.review_run_status.setText(f"Run saved. Target review unavailable: {exc}")
             finally:
                 self._measurement_settings = None
                 self.writer = None
