@@ -30,7 +30,8 @@ def capture(owner, positions):
         cell_mask = (cell == meta["cell_id"]) if cell is not None and meta["cell_id"] else np.zeros_like(mask)
         records[key] = (meta, state["stack"][z].copy(), mask, cell_mask)
         tagged.append(position.replace(sequence=sub.replace(metadata={**sub.metadata,"lipid_droplet":meta})))
-    owner._ld_review_pending = (records, _projection(state["stack"]).copy())
+    from .field_review import snapshot
+    owner._ld_review_pending = (records, _projection(state["stack"]).copy(), snapshot(owner))
     if hasattr(owner,"review_run_button"):
         owner.review_run_combo.clear()
         owner.review_run_button.setEnabled(False)
@@ -42,7 +43,7 @@ def completed(owner, sequence, folder):
     if not hasattr(owner,"review_run_button") or not getattr(owner,"_ld_review_pending",None):
         return
     from .large_dataset_viewing import AcquisitionIndex, ImageKey
-    records, projection = owner._ld_review_pending
+    records, projection, field_snapshot = owner._ld_review_pending
     folder = Path(folder)
     matches = []
     for p, pos in enumerate(sequence.stage_positions):
@@ -57,6 +58,7 @@ def completed(owner, sequence, folder):
     root = folder / "target_review"
     root.mkdir(exist_ok=True)
     owner.review_run_combo.clear()
+    np.savez_compressed(root/"field_snapshot.npz", **field_snapshot)
     np.save(root/"field_projection.npy",projection,allow_pickle=False)
     for p,key in matches:
         meta,gfp,mask,cell = records[key]
@@ -94,6 +96,10 @@ def add_step(owner, layout):
     button.clicked.connect(show)
     for control in (owner.review_run_status,owner.review_run_combo,button):
         form.addWidget(control)
+    from .field_review import action, reopen
+    restore = QPushButton("Reopen reviewed field from folder")
+    restore.clicked.connect(lambda: action(owner, reopen))
+    form.addWidget(restore)
     layout.addWidget(box)
 
 

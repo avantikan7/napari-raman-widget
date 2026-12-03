@@ -89,6 +89,23 @@ def add_metrics(w, layout):
     status=QLabel('Choose a T0 cell labels layer and set the baseline after segmenting all planes.')
     status.setWordWrap(True)
     state={}
+    from .tracking_film import observations, open_film, replay
+    def show_film(saved):
+        try:
+            if saved:
+                folder = QFileDialog.getExistingDirectory(w, "Choose fixed A/B/C acquisition folder")
+                if not folder:
+                    return
+                frames = replay(Path(folder), w.dry_match_distance_input.value())
+                open_film(w, frames, "Fixed-field shift recovery test")
+            else:
+                open_film(w, state.get("film", {}), "Tracked GFP droplets by elapsed minute")
+        except Exception as exc:
+            status.setText(str(exc))
+    for caption, saved in (("Review tracking filmstrip", False), ("Replay fixed A/B/C stacks", True)):
+        control = QPushButton(caption)
+        control.clicked.connect(lambda checked=False, saved=saved: show_film(saved))
+        panel.addWidget(control)
     def frame():
         stack=w._dry.get('stack')
         if stack is None or not w.dry_all_btn.isEnabled() or set(w._dry['raw_masks'])!=set(range(len(stack))):
@@ -158,8 +175,15 @@ def add_metrics(w, layout):
             count,area=totals.get(int(cid),(0,0.))
             initial=(totals if start else st['totals']).get(int(cid),(0,0.))[1]
             rows.append(dict(row_type='cell',cell_id=int(cid),minutes=t,ld_count=count,total_area_um2=area,total_area_over_t0=area/initial if initial else None))
+        preview_keys = list(st['base'])[:5]
+        reviewed_map = {key: mapping[key] for key in preview_keys}
+        for row in rows:
+            if row.get("t0_id") in reviewed_map and row["status"] == "ambiguous":
+                reviewed_map[row["t0_id"]] = ("ambiguous", None)
+        crops = observations(stack, linked, current, {k: st['base'][k] for k in preview_keys}, reviewed_map, shift)
         combined=st['rows']+rows
         save_rows(st['path'],combined)
+        st.setdefault('film', {})[t] = crops
         st['rows']=combined;st['times'].add(t)
         if start:
             st['totals']=totals;state.clear();state.update(st)

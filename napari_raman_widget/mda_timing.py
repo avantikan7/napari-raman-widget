@@ -65,6 +65,7 @@ class MdaTimeEstimate:
     raman_events: int
     imaging_frames: int
     learned_overheads: tuple = ()
+    cycle_seconds: tuple = ()
 
     @property
     def scheduled_wait_seconds(self):
@@ -162,6 +163,7 @@ def estimate_mda_time(
             tile_count = preview_sequence.grid_plan.num_positions()
             preview_sequence = preview_sequence.replace(grid_plan=None)
         events = preview_sequence.iter_events()
+    cycle_costs = {}
     for event_number, event in enumerate(events):
         if max_events is not None and event_number >= max_events:
             raise ValueError("Live timing preview omitted for this large sequence; "
@@ -214,10 +216,13 @@ def estimate_mda_time(
                 float(exposure_ms) / 1000.0 + (IMAGING_FRAME_OVERHEAD_S
                                              if overhead is None else overhead)
             ) * frame_count
+        t = event.index.get('t', 0)
+        cycle_costs[t] = cycle_costs.get(t, 0.0) + event_seconds
         active += event_seconds
         elapsed += event_seconds
 
     return MdaTimeEstimate(
+        cycle_seconds=tuple(cycle_costs.values()),
         duration_seconds=elapsed,
         active_seconds=active,
         raman_points=raman_points,

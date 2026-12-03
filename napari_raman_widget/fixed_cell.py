@@ -768,6 +768,12 @@ def _intensity_labels(stack, method, cutoff):
         masks = ndi.label(binary)[0]
     return masks.astype(np.uint32), float(cutoff)
 
+def _set_ld_progress(owner, message):
+    owner.fixed_run_progress.setText(message)
+    owner.fixed_review_progress.setText(message)
+    owner.fixed_review_progress.setVisible(bool(message))
+
+
 def _segment_droplets(owner):
     if getattr(owner, "_ld_busy", False):
         return
@@ -813,6 +819,7 @@ def _segment_droplets(owner):
     owner._ld_busy = True
     started = monotonic()
     key = (remote, stack.shape, str(model_name), tuple(sorted(kwargs.items())))
+    run_label = "RCC GPU Cellpose" if remote else ("CPU Cellpose" if method == "cellpose" else str(method))
     signals = _LDProgress(owner.fixed_segment_btn)
     timer = QTimer(signals)
     state = {"phase": "Loading model", "since": started, "done": 0, "total": 0}
@@ -831,20 +838,27 @@ def _segment_droplets(owner):
             if previous:
                 eta = max(0, previous - (now - state["since"]))
         suffix = f" | phase ETA ~{eta:.0f} s" if eta is not None and eta > 0 else ""
-        owner.fixed_run_progress.setText(f"{status} | elapsed {elapsed:.0f} s{suffix}")
+        _set_ld_progress(owner, f"{run_label} | {status} | elapsed {elapsed:.0f} s{suffix}")
     def phase(name):
         if state["phase"].startswith("Cellpose"):
             times = getattr(owner, "_ld_eval_times", {})
             times[key] = monotonic() - state["since"]
             owner._ld_eval_times = times
         state.update(phase=name, since=monotonic())
+        if name == "Scoring focus":
+            state["focus_start"] = state["since"]
         render()
     def scored(done, total):
         state.update(done=done, total=total)
     def stop(message):
         timer.stop()
         owner._ld_busy = False
-        owner.fixed_run_progress.setText(f"{message} | elapsed {monotonic()-started:.0f} s")
+        elapsed = monotonic() - started
+        detail = ""
+        if message == "Segmentation complete" and "focus_start" in state:
+            mask_time = state["focus_start"] - started
+            detail = f" (masks {mask_time:.0f} s, focus and display {elapsed - mask_time:.0f} s)"
+        _set_ld_progress(owner, f"{run_label} | {message} | elapsed {elapsed:.0f} s{detail}")
         signals.deleteLater()
         _update_fixed_ui_state(owner)
     signals.phase.connect(phase, Qt.QueuedConnection)
@@ -1187,6 +1201,8 @@ def _export_review(owner):
     cells = state.get("cell_labels")
     targets = state.get("targets", [])
     try:
+        from .field_review import snapshot
+        np.savez_compressed(path/"field_snapshot.npz", **snapshot(owner))
         for key, axes in (("raw_labels", "ZYX"), ("focused_labels", "ZYX"), ("cell_labels", "YX")):
             labels = state.get(key)
             if labels is not None:
@@ -1914,7 +1930,16 @@ def build_fixed_cell_controls(owner):
     owner.fixed_target_summary = QLabel("No focused LD targets yet.")
     owner.fixed_target_summary.setWordWrap(True)
     targets_layout.addWidget(owner.fixed_target_summary)
+    owner.fixed_review_progress = QLabel()
+    owner.fixed_review_progress.setWordWrap(True)
+    owner.fixed_review_progress.hide()
+    targets_layout.addWidget(owner.fixed_review_progress)
     dot_help = QCheckBox('How are the red dots chosen?')
+    dot_help.setToolTip(
+        "Choose one droplet per cell. On its sharpest GFP slice, the dot marks the point farthest from the droplet edge. "
+        "Check the membrane on that slice. Both edges must clear the Raman spot radius plus placement error. "
+        "If either margin fails or is unverified, skip Raman and keep tracking the same droplet."
+    )
     dot_rules = QLabel(
         'For each GFP droplet, the software scores sharpness on every labeled Z plane. On the '
         'sharpest plane, the red dot marks the mask pixel farthest from the edge. Candidates '
@@ -1966,6 +1991,10 @@ def build_fixed_cell_controls(owner):
     )
     keep_btn = QPushButton("Keep only selected targets")
     keep_btn.clicked.connect(lambda _checked=False: _review_selection(owner, keep_only=True))
+    from .field_review import action, propose, spot
+    proposal = QPushButton("Propose up to five · one per cell")
+    proposal.clicked.connect(lambda: action(owner, propose))
+    review_buttons.addWidget(proposal)
     review_buttons.addWidget(keep_btn)
     review_buttons.addWidget(owner.fixed_reject_btn)
     review_buttons.addWidget(owner.fixed_reset_btn)
@@ -2005,6 +2034,9 @@ def build_fixed_cell_controls(owner):
     target_layout.addWidget(owner.fixed_stage_status)
     from .target_review import add_coordinates
     add_coordinates(owner, target_layout)
+    inspect_spot = QPushButton("Inspect Raman spot on selected mask")
+    inspect_spot.clicked.connect(lambda: action(owner, spot))
+    target_layout.addWidget(inspect_spot)
 
     owner.fixed_prepare_btn = QPushButton("Send targets to shared Raman MDA")
     owner.fixed_prepare_btn.setMinimumHeight(34)

@@ -607,6 +607,9 @@ def install_unified_mda(owner):
             self.extensions_scroll.setMaximumHeight(360)
             self.extensions_scroll.setWidget(owner._mda_extension_panel)
             self.layout().insertWidget(self.layout().count() - 1, self.extensions_scroll)
+            self.schedule_preview = QLabel()
+            self.schedule_preview.setWordWrap(True)
+            self.time_plan.layout().addWidget(self.schedule_preview)
             self.output_description = QLabel()
             self.output_description.setWordWrap(True)
             self.layout().insertWidget(1, self.output_description)
@@ -882,6 +885,7 @@ def install_unified_mda(owner):
             if not self._ready:
                 return
             self._summary_timer.stop()
+            self.schedule_preview.clear()
             try:
                 sequence = self.value()
             except (ValueError, TypeError, RuntimeError) as error:
@@ -933,6 +937,20 @@ def install_unified_mda(owner):
                                              point_repeats=plan.extensions.raman.repeats,
                                              batch=plan.extensions.raman.batch,
                                              max_events=2000)
+                if sequence.time_plan and estimate.cycle_seconds:
+                    starts = list(sequence.time_plan)
+                    times = ", ".join(f"{t / 60:g}" for t in starts[:8])
+                    if len(starts) > 8:
+                        times += f", ... {starts[-1] / 60:g}"
+                    work = max(estimate.cycle_seconds)
+                    warning = ""
+                    if len(starts) > 1 and (not sequence.axis_order or sequence.axis_order[0] != "t"):
+                        warning = " Time repeats inside another axis; fields may start separately."
+                    elif any(cost > b - a for cost, a, b in zip(estimate.cycle_seconds, starts, starts[1:])):
+                        warning = " Scheduled interval exceeded."
+                    self.schedule_preview.setText(f"Planned starts (min): {times}. Longest cycle: "
+                                                  f"{work:.1f} s across camera and Raman events. "
+                                                  f"Allow extra time for motion and autofocus.{warning}")
                 if dense:
                     self.grid_summary.setText(
                         f"Dense Raman grid: {count:,} virtual positions. "
